@@ -1203,6 +1203,7 @@ with tab_timeline:
                 if event.get("year_confidence") == "low":
                     year_note += " · low confidence"
             year_tip = esc(event.get("year_evidence", ""))
+            page_note = f" · p. {int(event['page'])}" if isinstance(event.get("page"), int) else ""
 
             st.markdown(
                 f'<div style="display:flex;gap:12px;margin:6px 0 6px 20px;">'
@@ -1210,7 +1211,7 @@ with tab_timeline:
                 f'  <div class="citation-card" style="border-left:none;flex:1;margin:0;'
                 f'       border-left-color:transparent;">'
                 f'    <div style="color:#4A5568;font-size:0.73rem;margin-bottom:3px;" title="{year_tip}">'
-                f'      📄 {esc(event["filename"])} · <span style="color:#718096;">{esc(year_note)}</span>'
+                f'      📄 {esc(event["filename"])}{page_note} · <span style="color:#718096;">{esc(year_note)}</span>'
                 f'    </div>'
                 f'    <div style="color:#CBD5E0;font-size:0.88rem;">{esc(event["claim"])}</div>'
                 f'  </div>'

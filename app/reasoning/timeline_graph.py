@@ -26,6 +26,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from langgraph.graph import StateGraph, END
 
 from app.config import settings
+from app.reasoning.doc_sampling import sample_passages
 from app.reasoning.doc_year import detect_year
 from app.storage.db import SessionLocal
 from app.storage import models
@@ -44,7 +45,7 @@ _llm = ChatGroq(
 
 class TimelineState(TypedDict):
     project_id:      str
-    doc_texts:       List[dict]   # [{"filename", "year", "year_source", "year_evidence", "year_confidence", "text"}]
+    doc_texts:       List[dict]   # [{"filename", "year", "year_source", "year_evidence", "year_confidence", "passages"}]
     raw_events:      List[dict]   # extracted but unsorted
     timeline:        List[dict]   # final sorted timeline
 
@@ -84,9 +85,8 @@ def _guess_year(db, doc):
 
 def extract_dates_and_claims(state: TimelineState) -> TimelineState:
     """
-    For each document ask the LLM to extract:
-    - Publication year / date (from abstract, headers, or content)
-    - 2-3 key claims or findings
+    For each document: work out its year (from the document itself) and pick
+    passages spread evenly across the WHOLE document for the LLM to draw claims from.
     """
     db = SessionLocal()
     try:
@@ -98,18 +98,13 @@ def extract_dates_and_claims(state: TimelineState) -> TimelineState:
         )
         doc_texts: List[dict] = []
         for doc in docs:
-            # Use level-1 summary + first 2 level-3 paragraphs
-            chunks = []
-            l1 = db.query(models.Chunk).filter_by(doc_id=doc.doc_id, level=1).first()
-            if l1:
-                chunks.append(l1.text[:600])
-            l3s = (
-                db.query(models.Chunk)
+            rows = (
+                db.query(models.Chunk.page_number, models.Chunk.text)
                 .filter_by(doc_id=doc.doc_id, level=3)
-                .limit(2)
+                .order_by(models.Chunk.page_number)
                 .all()
             )
-            chunks.extend(c.text[:400] for c in l3s)
+            passages = sample_passages([(p, t) for p, t in rows])
             guess = _guess_year(db, doc)
             doc_texts.append({
                 "filename":        doc.filename,
@@ -117,7 +112,7 @@ def extract_dates_and_claims(state: TimelineState) -> TimelineState:
                 "year_source":     guess.source,
                 "year_evidence":   guess.evidence,
                 "year_confidence": guess.confidence,
-                "text":            "\n".join(chunks),
+                "passages":        passages,                    # [(page, text)] from across the document
             })
         return {**state, "doc_texts": doc_texts}
     finally:
@@ -129,41 +124,60 @@ def order_timeline(state: TimelineState) -> TimelineState:
     raw_events: List[dict] = []
 
     for doc in state["doc_texts"]:
+        passages = doc["passages"]
+        shown_pages = {page for page, _ in passages}
+        body = "\n\n".join(f"[p. {page}] {text}" for page, text in passages)
         prompt = f"""Extract timeline information from this document.
 
 Filename: {doc['filename']}
 Publication year: {doc['year']}  (already determined from the document; do not change or guess it)
 
-Content:
-{doc['text']}
+These passages are spread from the start to the end of the document, so the findings you
+choose should cover different parts of it, not just the opening:
 
-Extract 2-3 key findings, claims, or methodological advances from this document.
+{body}
+
+Extract 3-4 key findings, claims, or methodological advances that these passages support.
+Each must be stated in the passage it cites. Skip praise, history of the field and
+anything the passages do not actually say.
 
 Return a JSON object:
 {{
   "filename": "{doc['filename']}",
   "events": [
-    {{"claim": "<one concise key finding or claim>", "importance": "high|medium|low"}}
+    {{"claim": "<one concise key finding or claim>", "page": <page number of the passage it comes from>, "importance": "high|medium|low"}}
   ]
 }}
 
 Respond with only the JSON object, no markdown."""
 
-        try:
-            resp = _llm.invoke([
-                SystemMessage(content="You are a timeline extractor. Return only valid JSON."),
-                HumanMessage(content=prompt),
-            ])
-            raw = resp.content.strip()
-            if raw.startswith("```"):
-                raw = raw.split("```")[1]
-                if raw.startswith("json"):
-                    raw = raw[4:]
-            event = json.loads(raw)
-            events = event.get("events", []) if isinstance(event, dict) else []
-        except Exception as e:
-            logger.warning(f"Timeline extraction failed for {doc['filename']}: {e}")
-            events = []
+        events: list = []
+        if not passages:
+            logger.info(f"No usable body text to sample for {doc['filename']}")
+        else:
+            try:
+                resp = _llm.invoke([
+                    SystemMessage(content="You are a timeline extractor. Return only valid JSON."),
+                    HumanMessage(content=prompt),
+                ])
+                raw = resp.content.strip()
+                if raw.startswith("```"):
+                    raw = raw.split("```")[1]
+                    if raw.startswith("json"):
+                        raw = raw[4:]
+                event = json.loads(raw)
+                events = event.get("events", []) if isinstance(event, dict) else []
+            except Exception as e:
+                logger.warning(f"Timeline extraction failed for {doc['filename']}: {e}")
+                events = []
+
+        # A cited page must be one the model was actually shown; otherwise drop it.
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            page = ev.get("page")
+            ev["page"] = page if isinstance(page, int) and page in shown_pages else None
+        events = [ev for ev in events if isinstance(ev, dict)]
         # The year always comes from the document itself, never from the model
         raw_events.append({
             "year":            doc["year"],
@@ -208,6 +222,7 @@ def format_timeline(state: TimelineState) -> TimelineState:
                 "year_confidence": doc_event.get("year_confidence", "none"),
                 "filename":        filename,
                 "claim":           claim,
+                "page":            ev.get("page"),
                 "importance":      ev.get("importance", "medium"),
             })
 

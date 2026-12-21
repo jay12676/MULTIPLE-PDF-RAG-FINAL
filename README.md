@@ -280,8 +280,11 @@ Triggered: user clicks "Build Timeline" in the Timeline tab
 Pipeline:
   For each document, work out its publication year from the document itself
     (copyright / publication notices, a dated line on the first pages, the file name)
-  Ask GROQ only for the 2-3 key claims of each document (the year is given, not guessed)
-  Sort by year, de-duplicate, and show where each year came from
+  Pick ~8 passages spread evenly from the start to the end of the document (doc_sampling.py),
+    skipping front matter, contents, reference lists and index pages
+  Ask GROQ for 3-4 key claims drawn from those passages, each with the page it comes from
+    (the year is given, not guessed)
+  Sort by year, de-duplicate, and show where each year and each claim came from
   A document with no date evidence is shown as "Undated", never given its upload year
 
 Output in Streamlit:
@@ -693,7 +696,8 @@ After all PDFs indexed:
         └─ Timeline Pipeline (on-demand)
              User clicks "Build Timeline"
              Year per document detected from its own text (doc_year.py)
-             GROQ extracts the key claims; events sorted by year
+             ~8 passages sampled across the whole document (doc_sampling.py)
+             GROQ extracts the key claims, each cited to a page; events sorted by year
              Available via POST /timeline?project_id=...
 ```
 
@@ -870,6 +874,7 @@ DocuMind/
 │   │   ├── insights_graph.py         # proactive insights
 │   │   ├── timeline_graph.py         # evolution timeline
 │   │   ├── doc_year.py               # finds a document's publication year from its own text
+│   │   ├── doc_sampling.py           # picks passages from across a whole document for the timeline
 │   │   └── state.py                  # shared typed state
 │   │
 │   ├── memory/
@@ -884,7 +889,8 @@ DocuMind/
 │   ├── test_answer_format.py         # 26 tests: how answers are rendered in the chat
 │   ├── test_doc_year.py              # 17 tests: how a document's year is detected
 │   ├── test_streaming.py             # 7 tests: the live /query stream (order, errors, saving)
-│   └── test_stream_client.py         # 6 tests: the frontend's stream reader
+│   ├── test_stream_client.py         # 6 tests: the frontend's stream reader
+│   └── test_doc_sampling.py          # 13 tests: which passages the timeline reads
 │
 ├── data/
 │   ├── uploads/                      # raw PDFs
@@ -1161,11 +1167,11 @@ run them in the container too:
 docker compose exec -T backend python -W ignore - < tests/test_streaming.py
 ```
 
-The answer renderer (26 tests), the stream reader (6) and the year detector (17) need nothing
-but Python, so run them from the project folder:
+The answer renderer (26 tests), the stream reader (6), the year detector (17) and the
+timeline sampler (13) need nothing but Python, so run them from the project folder:
 
 ```bash
-python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year -v
+python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year tests.test_doc_sampling -v
 ```
 
 ---
@@ -1188,7 +1194,11 @@ python -m unittest tests.test_answer_format tests.test_stream_client tests.test_
   A document with none of those shows as "Undated". A 2009 book that only prints an old
   copyright year would be dated to that year.
 - **One year per document.** A long book gets a single date, so a timeline of one document is a
-  point, not a history. The Timeline is most useful across several documents from different years.
+  point, not a history (its claims now span the whole book, but all sit under one year). The
+  Timeline is most useful across several documents from different years.
+- **Timeline claims come from about 8 sampled passages.** They are spread evenly across the
+  document, so a topic that is covered only in one chapter can be missed, and a sampled passage
+  can start or end mid-sentence.
 - **Slide decks give less to work with.** Pages with a few words make weak passages for the
   contradiction detector and for citations.
 - **SQLite is single-writer.** Use PostgreSQL (`DATABASE_URL`) for production.
