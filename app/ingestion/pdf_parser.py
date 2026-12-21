@@ -76,39 +76,43 @@ class PDFParser:
         """
         doc = fitz.open(pdf_path)
         total = len(doc)
+        doc.close()
+        if total == 0:
+            return []
 
-        # Pre-extract raw fitz page data (must be done in main thread)
-        # We pass page_index only — each worker re-opens the doc to avoid
-        # sharing a non-thread-safe fitz.Document object.
         results: List[ParsedPage] = [None] * total  # type: ignore
 
-        def _parse_one(page_index: int) -> tuple[int, ParsedPage]:
-            # Each thread opens its own fitz document handle
+        def _parse_batch(indices: List[int]) -> List[tuple]:
+            # Open the file ONCE per worker thread (fitz.Document is not
+            # thread-safe, so threads can't share a handle). Opening a large PDF
+            # costs ~0.7s, so re-opening it for every page used to dominate
+            # the whole ingest time.
+            out = []
             _doc = fitz.open(pdf_path)
-            page = _doc[page_index]
-            result = self._process_page(page, page_index + 1)
-            _doc.close()
-            return page_index, result
+            try:
+                for i in indices:
+                    try:
+                        out.append((i, self._process_page(_doc[i], i + 1)))
+                    except Exception as e:
+                        logger.warning(f"[pdf_parser] page {i+1} failed: {e}")
+                        # Blank page so indexing doesn't skip the slot
+                        out.append((i, ParsedPage(
+                            page_number=i + 1, text="", has_tables=False,
+                            is_ocr=False, word_count=0,
+                        )))
+            finally:
+                _doc.close()
+            return out
 
-        with ThreadPoolExecutor(max_workers=_PARSE_WORKERS) as pool:
-            futures = {pool.submit(_parse_one, i): i for i in range(total)}
-            for future in as_completed(futures):
-                try:
-                    idx, parsed = future.result()
+        workers = max(1, min(_PARSE_WORKERS, total))
+        # Strided split keeps the load balanced (OCR / table pages are clustered)
+        batches = [list(range(w, total, workers)) for w in range(workers)]
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for batch_result in pool.map(_parse_batch, batches):
+                for idx, parsed in batch_result:
                     results[idx] = parsed
-                except Exception as e:
-                    idx = futures[future]
-                    logger.warning(f"[pdf_parser] page {idx+1} failed: {e}")
-                    # Insert a blank page so indexing doesn't skip the slot
-                    results[idx] = ParsedPage(
-                        page_number=idx + 1,
-                        text="",
-                        has_tables=False,
-                        is_ocr=False,
-                        word_count=0,
-                    )
 
-        doc.close()
         return results
 
     def validate(self, pdf_path: str) -> tuple[bool, str]:
@@ -177,6 +181,11 @@ class PDFParser:
 
     def _extract_tables(self, page: fitz.Page) -> tuple[bool, str]:
         try:
+            # find_tables() works from ruled lines / rectangles. A page with no
+            # vector drawings cannot contain such a table, and the detection is
+            # the slowest per-page step, so skip those pages.
+            if not page.get_drawings():
+                return False, ""
             tables = page.find_tables()
             if not tables.tables:
                 return False, ""

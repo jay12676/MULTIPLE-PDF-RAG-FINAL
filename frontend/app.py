@@ -287,6 +287,7 @@ def _init_state():
         "messages":      [],       # {"role": "user|assistant", "content": "...", "meta": {...}}
         "upload_jobs":   [],       # [{"filename": ..., "job_id": ..., "doc_id": ...}]
         "failed_uploads": [],      # [{"filename": ..., "error": ...}]
+        "uploader_key":  0,        # bumping this resets (empties) the file uploader
         "pending_input": "",       # pre-filled from follow-up button click
     }
     for k, v in defaults.items():
@@ -351,6 +352,7 @@ with st.sidebar:
         type=["pdf"],
         accept_multiple_files=True,
         label_visibility="collapsed",
+        key=f"uploader_{st.session_state['uploader_key']}",
     )
 
     if uploaded and st.button("⬆ Upload & Index", use_container_width=True):
@@ -362,8 +364,18 @@ with st.sidebar:
         for item in result.get("accepted", []):
             st.session_state["upload_jobs"].append(item)
 
-        if result.get("rejected"):
-            st.warning(f"Rejected (not PDF): {result['rejected']}")
+        for name in result.get("rejected", []):
+            # kept in session state so the message survives the uploader reset below
+            st.session_state["failed_uploads"].append(
+                {"filename": name, "error": "rejected — not a PDF"}
+            )
+
+        # Empty the uploader once files were accepted, so a second click can't
+        # queue the same PDFs again (that used to block the worker for minutes).
+        if result.get("accepted"):
+            _get_docs.clear()
+            st.session_state["uploader_key"] += 1
+            st.rerun()
 
     # ── Upload Progress ──────────────────────────────────────────────────────
     if st.session_state["upload_jobs"]:
