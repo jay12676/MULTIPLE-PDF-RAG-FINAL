@@ -54,10 +54,14 @@ DocuMind adds **5 features that do not exist in any current tool**:
    - [Phase 5: Response — Stream to UI](#phase-5-response--stream-to-ui)
    - [Phase 6: Unique Feature Pipelines](#phase-6-unique-feature-pipelines)
 7. [Scalability Design](#scalability-design)
-8. [Tech Stack](#tech-stack)
-9. [Folder Structure](#folder-structure)
-10. [API Endpoints](#api-endpoints)
-11. [Setup & Run](#setup--run)
+8. [Reliability & Concurrency](#reliability--concurrency)
+9. [Accuracy Safeguards](#accuracy-safeguards)
+10. [Tech Stack](#tech-stack)
+11. [Folder Structure](#folder-structure)
+12. [API Endpoints](#api-endpoints)
+13. [Setup & Run](#setup--run)
+14. [Running the Tests](#running-the-tests)
+15. [Known Limitations](#known-limitations)
 
 ---
 
@@ -87,7 +91,7 @@ YOU UPLOAD A PDF
 │  We can't feed 500 pages at once. So we break the PDF           │
 │  into small overlapping pieces called "chunks".                 │
 │                                                                 │
-│  4-Level Hierarchy:                                             │
+│  Hierarchy (levels 1-3 are built; level 4 is not run):          │
 │                                                                 │
 │  Level 1 → 1 chunk = entire document summary                   │
 │             Used for: "What is this document about?"           │
@@ -97,12 +101,12 @@ YOU UPLOAD A PDF
 │             Used for: section-level questions                   │
 │                                                                 │
 │  Level 3 → paragraph chunks                                     │
-│             512 tokens each, 64 token overlap                   │
+│             512 words each, 64 word overlap                     │
 │             ← this is the main retrieval unit                  │
 │             Used for: most questions                            │
 │                                                                 │
-│  Level 4 → sentence chunks                                      │
-│             Used for: exact citation pinpointing               │
+│  Level 4 → sentence chunks (implemented, deliberately not run)  │
+│             Exact quotes are found at answer time instead       │
 │                                                                 │
 │  Each chunk carries:                                            │
 │    doc_id, page_number, section, level, text                    │
@@ -151,14 +155,14 @@ YOU UPLOAD A PDF
 └─────────────────────────────────────────────────────────────────┘
 
 WHEN USER ASKS A QUESTION:
-  Question → embed → search FAISS → find top-20 similar chunks
+  Question → embed → search FAISS + BM25 → rerank → keep the best 6 chunks
            → retrieve chunk text from SQLite
            → send chunks + question to GROQ LLM
            → LLM answers using only those chunks
            → cites doc name + page number
 ```
 
-**Key point:** The LLM never reads your full PDFs. It only reads the 20 most relevant chunks retrieved for each question. This is why it's fast and accurate regardless of how many pages or PDFs you have.
+**Key point:** The LLM never reads your full PDFs. It only reads the 6 most relevant chunks retrieved for each question. This is why it's fast and accurate regardless of how many pages or PDFs you have.
 
 ---
 
@@ -171,11 +175,18 @@ Automatically scans all uploaded PDFs and surfaces places where they disagree.
 ```
 Triggered: after all PDFs are indexed OR on-demand via button
 
-Pipeline:
-  For each major topic found across docs:
-    Pull top chunks from all documents about that topic
-    Send to GROQ: "Do any of these chunks contradict each other?"
-    If YES → store as contradiction with both sides cited
+Pipeline (for every pair of documents):
+  1. Pick up to 8 substantial passages from the smaller document
+     (skips thin passages, front matter, contents pages, bibliographies)
+  2. For each one, find the best matching passage in the other document:
+     vector search restricted to that document, then cross-encoder rerank.
+     No close match on the same topic → skip it.
+  3. A strict judge decides: do the two passages answer the SAME question
+     and give INCOMPATIBLE answers? History, background, criticised views
+     and differences of method or scope do not count.
+  4. Both quotes must appear word-for-word in the source passages.
+  5. A second, skeptical reviewer must agree before anything is saved.
+  6. Saved with page numbers: [p. 4] ... [p. 11]
 
 Output in Streamlit:
 
@@ -354,8 +365,8 @@ Output in Streamlit (shown in dashboard on first load):
 │                                                                          │
 │  POST /upload        POST /query          GET /insights                  │
 │  GET /jobs/{id}      GET /contradictions  GET /gaps                      │
-│  GET /documents      GET /questions       GET /timeline                  │
-│  DELETE /documents   GET /sessions        GET /audit                     │
+│  GET /documents      GET /questions       POST /timeline                 │
+│  DELETE /documents   POST /brief          GET /health                    │
 │                                                                          │
 │  ┌──────────────────────┐   ┌────────────────────────────────────────┐  │
 │  │   INGESTION QUEUE    │   │   QUERY + UNIQUE FEATURES ENGINE       │  │
@@ -534,14 +545,30 @@ FAISS Vector Store                BM25 Keyword Index
   Stores vectors                    Stores token frequencies
   HNSW ANN index                    For exact name/code search
   Sharded per project               Pickled per project
-  Written to disk every batch
+  Written to disk once per upload (atomic swap)
         │
         ▼
 SQLite / PostgreSQL
   documents: doc_id, title, pages, project_id, upload_date
-  chunks:    chunk_id, doc_id, page_no, level, section, text
+  chunks:    chunk_id, doc_id, page_no, level, section, text, faiss_idx
   (chunk text needed to show citations and pass to LLM)
 ```
+
+**How the three stores stay consistent** (the API and the Celery worker are separate
+processes, each with its own in-memory copy of the indexes):
+
+- **One writer at a time per project.** Index writes happen inside a Redis lock
+  (`documind:index-lock:<project_id>`, auto-expires after 15 minutes if a worker dies).
+  Embedding runs *outside* the lock, so slow work never blocks other uploads.
+- **Atomic files.** Indexes are written to a temp file and swapped in with `os.replace`,
+  so a reader never sees a half-written file.
+- **Change detection.** Every process compares a file signature (modified time, size and
+  inode) before using its in-memory copy, and reloads when another process changed it.
+  If the files were deleted, the stale copy is dropped instead of being served.
+- **Fast delete.** Deleting a document keeps the stored vectors of the remaining chunks and
+  rebuilds from them (`retain()`); nothing is re-embedded. It takes about 0.3 s.
+- **Safe upload task.** A re-delivered task for an already-indexed document is skipped, and if
+  the document is deleted while it is still being processed, the result is discarded.
 
 ---
 
@@ -555,19 +582,31 @@ Embed question → 384-dim vector
         │
         ├──────────────────────────────────┐
         ▼                                  ▼
-FAISS: top-50 by cosine similarity    BM25: top-50 by keyword score
+FAISS top-30 by cosine similarity    BM25 top-30 by keyword score
         │                                  │
         └──────────────┬───────────────────┘
                        ▼
-        Reciprocal Rank Fusion → top-100 combined
+        Reciprocal Rank Fusion (k = 60) → combined list
                        │
                        ▼
-        Cross-encoder re-ranking → top-20 final chunks
+        Take the best 40, fetch their text from SQLite
                        │
                        ▼
-        Fetch full chunk text from SQLite
-        Attach: doc_title, page_no, section
+        Drop contents pages and bibliographies (chunk_filter.py)
+        Keep up to 25 candidates
+                       │
+                       ▼
+        Cross-encoder re-ranking → top-10 per sub-question
+                       │
+                       ▼
+        Merge sub-questions, de-duplicate → top-6 chunks overall
+        Attach: doc_title, page_no, section, chunk_id
 ```
+
+The filter in [chunk_filter.py](app/retrieval/chunk_filter.py) flags table-of-contents pages
+(many numbered headings or dot leaders), pages that open with "References" or "Bibliography",
+and text that is mostly citations (dense with years and publication markers). If fewer than
+3 chunks survive, the unfiltered list is used instead, so a question is never left without evidence.
 
 ---
 
@@ -577,26 +616,38 @@ FAISS: top-50 by cosine similarity    BM25: top-50 by keyword score
 LangGraph StateGraph
 ─────────────────────────────────────────────────────
 
-  START → Query Decomposer (splits into sub-questions)
-       → Retriever nodes (parallel, one per sub-question)
-       → Evidence Aggregator (merge, deduplicate, flag conflicts)
-       → Reasoning Node (GROQ LLM synthesizes answer)
-       → Sufficient? YES → Formatter → END
-                    NO  → refine queries, loop back (max 3x)
+  START → decompose  (splits a complex question into 2-4 sub-questions;
+                      short questions skip the LLM entirely)
+        → retrieve   (parallel, one thread per sub-question)
+        → aggregate  (numbers the evidence [1] [2] [3] ...)
+        → reason     (GROQ LLM writes the answer, citing [n])
+        → format     (citation cards, exact quotes, follow-up questions)
+        → END
 ```
+
+The graph is linear: it runs once per question and does not loop back.
+
+**Confidence** is not the model's self-rating. It is the average of the top-3 reranker
+scores, clamped and mapped to 5%-99%. It tells you how well the evidence matched the
+question, not whether the answer is correct.
 
 ---
 
 ### Phase 5: Response — Stream to UI
 
 ```
-GROQ streams tokens → FastAPI SSE → Streamlit st.write_stream()
-After stream ends:
+GROQ writes the full answer → FastAPI replays it word by word as SSE → Streamlit
+After the answer arrives:
   citations    → st.expander() per source
   confidence   → st.progress()
   follow_ups   → st.button() per suggestion
-  audit entry  → written to DB silently
+  audit entry  → written to DB silently (stores the real chunk_ids used)
 ```
+
+> The streaming is simulated: the backend finishes the whole answer first, then sends it
+> in small pieces. The UI shows a typing indicator until the answer is ready.
+> `/query` and `/upload` are ordinary `def` routes, so FastAPI runs them in worker threads
+> and a slow question does not block `/health` or other requests.
 
 ---
 
@@ -608,9 +659,9 @@ All 5 unique features run as **separate LangGraph pipelines** triggered after in
 After all PDFs indexed:
         │
         ├─ LangGraph: Contradiction Pipeline
-        │    Sample overlapping topic chunks from all docs
-        │    GROQ: "Do any chunks say conflicting things?"
-        │    Store results → contradictions table in DB
+        │    Match same-topic passages across each pair of docs
+        │    GROQ judge → verbatim-quote check → skeptical reviewer
+        │    Store results (with page numbers) → contradictions table
         │    Available via GET /contradictions
         │
         ├─ LangGraph: Knowledge Gap Pipeline
@@ -648,10 +699,13 @@ After all PDFs indexed:
 | 1000+ page PDF | PyMuPDF streams one page at a time — RAM never spikes |
 | Any number of PDFs | FAISS sharded per project — unused shards stay on disk |
 | Slow embedding | Celery workers batch 256 chunks — add workers to scale |
+| Slow PDF parsing | Each of 4 threads opens the file once and takes an interleaved share of the pages (opening it once per page cost 0.7 s each on a 487-page book). Table detection is skipped on pages with no ruled lines |
+| Several uploads at once | One Redis lock per project serialises only the short index write; embedding runs in parallel |
+| Delete a document | Rebuilt from stored vectors, no re-embedding (about 0.3 s) |
 | Repeated questions | Redis cache 1-hour TTL — skips LLM entirely |
 | Unique feature pipelines | Run as background Celery jobs after indexing — non-blocking |
 | Contradiction scan | Only runs once per upload batch, results cached in DB |
-| Many concurrent users | FastAPI async + Celery queue — no blocking |
+| Many concurrent users | Blocking routes run in FastAPI's thread pool, so `/health` stays fast during a slow query; heavy work goes to the Celery queue |
 | FAISS gets large | Switch to IndexIVFFlat (nlist=1024) for sublinear search |
 | Cheap VPS (2 GB RAM) | Embeddings + reranking use **fastembed (ONNX runtime)** instead of PyTorch — the whole stack fits a 2 GB / 2 vCPU droplet |
 
@@ -671,12 +725,57 @@ The LLM runs remotely on GROQ, and the local ML models use the **ONNX runtime** 
 
 ---
 
+## Reliability & Concurrency
+
+The FastAPI process and the Celery worker are separate programs. Each keeps its own
+in-memory copy of the FAISS and BM25 indexes, so they have to agree about what is on disk.
+
+| Problem | What the code does |
+|---|---|
+| Worker still serves a deleted document | Each process checks a file signature (modified time, size, inode) before using its copy. If the files changed, it reloads. If they were deleted, it drops the copy. |
+| Two uploads overwrite each other's index | Index writes run inside a per-project Redis lock (`app/storage/locks.py`). Embedding happens outside the lock, so only the short write is serialised. |
+| A crash leaves a half-written index | Files are written to a temp name and swapped in with `os.replace`. A reader that sees the index and ID map disagree retries until they match. |
+| Delete re-embeds the whole project | `retain()` keeps the stored vectors of the remaining chunks and rebuilds from them. About 0.3 s, no embedding. One shared function (`index_rebuild.py`) replaces three copies of the old rebuild code. |
+| The same task is delivered twice | The ingest task skips a document that is already `indexed`. |
+| A document is deleted while still being processed | Inside the lock the task checks the document still exists. If not, it returns `cancelled` and writes nothing. |
+| A slow question blocks everything | `/query` and `/upload` are plain `def` routes, so FastAPI runs them in its thread pool. `/health` stayed at about 8 ms during a 22 s question. |
+| The audit log could not prove which evidence was used | Each citation carries its real `chunk_id`, and the audit log stores those ids instead of the numbers 1, 2, 3. |
+
+**Upload speed.** The parser used to open the PDF again for every page, which cost about
+0.7 s each on a 487-page book. Now each of 4 threads opens the file once and takes an
+interleaved share of the pages. Table detection is skipped on pages that have no drawn lines.
+Measured on a 7.8 MB, 487-page book: parsing went from roughly 345-470 s to 107 s, and a
+full upload from about 458 s to 147 s.
+
+---
+
+## Accuracy Safeguards
+
+- **Citations skip junk.** Contents pages and bibliographies are filtered out before the
+  re-ranker, so they cannot take an evidence slot or show up as a source.
+- **Contradictions are strict.** Two passages are only compared when they are about the same
+  question. The judge must be able to say each document holds that position itself (not as
+  history or as a view it criticises), and the two must be impossible to both be true.
+  Quotes must appear word-for-word in the source, and a second reviewer has to agree.
+  Control tests: a made-up pair with opposite findings was found, and a history-of-science
+  passage that only looked like a conflict was rejected. A real pair of documents that agree
+  returns zero contradictions, which is a correct result, not an error.
+- **Confidence is evidence strength.** It comes from the re-ranker scores, not from the
+  model. It says how well the retrieved text matched the question. It is not a guarantee
+  that the answer is right. The contradiction cards show the judge's own rating, which is
+  only a rough guide.
+- **The UI escapes everything.** Text from PDFs and from the model is HTML-escaped before it
+  is placed in the page. `[1]`, `[2]` markers stay in the answer as small superscripts that
+  match the numbered source cards.
+
+---
+
 ## Tech Stack
 
 | Layer | Technology | Purpose |
 |---|---|---|
 | **Frontend** | **Streamlit** | **Chat, Contradictions, Gaps, Timeline, Insights UI** |
-| LLM | GROQ API (llama3-70b) | Reasoning, contradiction detection, insight generation |
+| LLM | GROQ API (any model your key can use, e.g. `openai/gpt-oss-120b`) | Reasoning, contradiction detection, insight generation |
 | Embeddings | fastembed (ONNX) — all-MiniLM-L6-v2 | Chunk + query vectorization — no PyTorch, low RAM |
 | Orchestration | LangChain + LangGraph | All reasoning pipelines (Q&A + 5 unique features) |
 | Vector Store | FAISS | ANN search over chunk embeddings |
@@ -684,7 +783,7 @@ The LLM runs remotely on GROQ, and the local ML models use the **ONNX runtime** 
 | Re-ranking | fastembed cross-encoder (ms-marco-MiniLM) | Precision re-ranking — no PyTorch |
 | PDF Parsing | PyMuPDF (fitz) | Page-by-page text extraction |
 | OCR | Tesseract (pytesseract) | Scanned page fallback (EasyOCR removed — it required PyTorch) |
-| Backend | FastAPI | Async REST + SSE streaming |
+| Backend | FastAPI | REST + SSE streaming |
 | Task Queue | Celery + Redis | Background ingestion + feature pipelines |
 | Database | SQLite (dev) / PostgreSQL (prod) | Chunks, docs, contradictions, gaps, insights |
 | Cache | Redis | Query cache + session memory |
@@ -698,82 +797,74 @@ The LLM runs remotely on GROQ, and the local ML models use the **ONNX runtime** 
 DocuMind/
 │
 ├── frontend/
-│   ├── app.py                        # Streamlit entry point
-│   ├── pages/
-│   │   ├── 1_Chat.py                 # Chat + smart questions
-│   │   ├── 2_Contradictions.py       # Contradiction viewer
-│   │   ├── 3_Knowledge_Gaps.py       # Gap finder viewer
-│   │   ├── 4_Timeline.py             # Evolution timeline
-│   │   └── 5_Insights.py             # Proactive insights dashboard
-│   ├── components/
-│   │   ├── sidebar.py                # Project selector + uploader
-│   │   ├── citation_card.py          # st.expander citation
-│   │   ├── confidence_meter.py       # st.progress bar
-│   │   ├── contradiction_card.py     # Contradiction display component
-│   │   ├── gap_card.py               # Knowledge gap display
-│   │   ├── insight_card.py           # Insight card component
-│   │   └── upload_tracker.py         # Per-file progress bar
-│   └── api_client.py                 # All HTTP calls in one place
+│   ├── app.py                        # the whole Streamlit UI (sidebar + 7 tabs)
+│   └── api_client.py                 # every HTTP call to the backend, with timeouts
 │
 ├── app/
-│   ├── main.py
-│   ├── config.py
+│   ├── main.py                       # FastAPI app, routers, startup index sync
+│   ├── config.py                     # settings loaded from .env
 │   │
 │   ├── api/routes/
 │   │   ├── upload.py                 # POST /upload — PDF only
-│   │   ├── query.py                  # POST /query — streaming
-│   │   ├── documents.py              # GET / DELETE /documents
+│   │   ├── query.py                  # POST /query — SSE answer
+│   │   ├── documents.py              # GET /documents, DELETE /documents/{doc_id}
 │   │   ├── jobs.py                   # GET /jobs/{job_id}
-│   │   ├── sessions.py               # Conversation history
-│   │   ├── contradictions.py         # GET /contradictions
-│   │   ├── gaps.py                   # GET /gaps
-│   │   ├── questions.py              # GET /questions
-│   │   ├── timeline.py               # GET /timeline
-│   │   ├── insights.py               # GET /insights
-│   │   └── audit.py                  # GET /audit
+│   │   ├── contradictions.py         # GET /contradictions, POST /contradictions/run
+│   │   ├── gaps.py                   # GET /gaps, POST /gaps/run
+│   │   ├── questions.py              # GET /questions, POST /questions/run
+│   │   ├── insights.py               # GET /insights, POST /insights/run
+│   │   ├── timeline.py               # POST /timeline
+│   │   └── brief.py                  # POST /brief
 │   │
 │   ├── ingestion/
-│   │   ├── pdf_parser.py             # PyMuPDF + OCR, page streaming
-│   │   ├── chunker.py                # 4-level hierarchical chunking
-│   │   ├── metadata_extractor.py     # Title, pages, doc type
-│   │   └── embedder.py               # Batch embedding
+│   │   ├── pdf_parser.py             # PyMuPDF + OCR, one file handle per thread
+│   │   ├── chunker.py                # levels 1-3 (level 4 implemented, not run)
+│   │   └── embedder.py               # fastembed / ONNX batch embedding
 │   │
 │   ├── storage/
-│   │   ├── vector_store.py           # FAISS shard management
-│   │   ├── bm25_store.py             # BM25 per project
+│   │   ├── vector_store.py           # FAISS HNSW per project, atomic writes
+│   │   ├── bm25_store.py             # BM25 per project, atomic writes
+│   │   ├── index_rebuild.py          # one shared rebuild (re-uses stored vectors)
+│   │   ├── locks.py                  # per-project Redis lock for index writers
 │   │   ├── db.py                     # SQLAlchemy setup
-│   │   └── models.py                 # Document, Chunk, Contradiction,
-│   │                                 # Gap, Insight, AuditLog ORM models
+│   │   └── models.py                 # Document, Chunk, Contradiction, KnowledgeGap,
+│   │                                 # Insight, SmartQuestion, SourceGuide, AuditLog
 │   ├── retrieval/
 │   │   ├── hybrid_search.py          # FAISS + BM25 + RRF
-│   │   ├── reranker.py               # Cross-encoder
-│   │   └── context_assembler.py      # Final context builder
+│   │   ├── reranker.py               # cross-encoder
+│   │   ├── context_assembler.py      # chunk_id -> text + metadata from SQLite
+│   │   └── chunk_filter.py           # drops contents pages and bibliographies
 │   │
 │   ├── reasoning/
-│   │   ├── qa_graph.py               # Q&A LangGraph pipeline
-│   │   ├── contradiction_graph.py    # Contradiction detection pipeline
-│   │   ├── gap_graph.py              # Knowledge gap pipeline
-│   │   ├── questions_graph.py        # Smart question generation pipeline
-│   │   ├── insights_graph.py         # Proactive insights pipeline
-│   │   ├── timeline_graph.py         # Evolution timeline pipeline
-│   │   └── state.py                  # Shared typed state schema
+│   │   ├── qa_graph.py               # linear 5-node Q&A graph
+│   │   ├── nodes/                    # decompose, retrieve, aggregate, reason, format
+│   │   ├── contradiction_graph.py    # matched passages -> judge -> reviewer
+│   │   ├── gap_graph.py              # knowledge gaps
+│   │   ├── questions_graph.py        # smart questions
+│   │   ├── insights_graph.py         # proactive insights
+│   │   ├── timeline_graph.py         # evolution timeline
+│   │   └── state.py                  # shared typed state
 │   │
 │   ├── memory/
-│   │   ├── session_manager.py        # Redis conversation history
-│   │   └── follow_up_generator.py    # Follow-up suggestions
+│   │   └── session_manager.py        # Redis conversation history
 │   │
 │   └── workers/
 │       ├── celery_app.py
-│       └── tasks.py                  # ingest_pdf + run_feature_pipelines
+│       └── tasks.py                  # ingest_pdf + gaps / contradictions / source guide
+│
+├── tests/
+│   └── test_index_reliability.py     # 12 tests for the index consistency work
 │
 ├── data/
-│   ├── uploads/                      # Raw PDFs
+│   ├── uploads/                      # raw PDFs
 │   ├── indexes/                      # FAISS + BM25 per project
 │   └── db/                           # SQLite (dev)
 │
-├── .env.example
-├── requirements.txt
+├── Dockerfile.backend / Dockerfile.celery / Dockerfile.frontend
 ├── docker-compose.yml
+├── start.bat                         # Windows: launches backend, worker, frontend
+├── requirements.txt
+├── .env.example
 └── README.md
 ```
 
@@ -787,14 +878,17 @@ DocuMind/
 | GET | `/jobs/{job_id}` | Upload + indexing progress |
 | POST | `/query` | Ask a question (streaming SSE) |
 | GET | `/documents` | List indexed PDFs in a project |
-| DELETE | `/documents/{id}` | Remove a PDF |
+| DELETE | `/documents/{doc_id}` | Remove a PDF (fast: no re-embedding) |
 | GET | `/contradictions` | Get detected contradictions |
 | GET | `/gaps` | Get knowledge gaps |
 | GET | `/questions` | Get smart questions for doc set |
-| GET | `/timeline` | Get evolution timeline for a topic |
+| POST | `/timeline` | Build the evolution timeline for a topic |
 | GET | `/insights` | Get proactive insights |
-| GET | `/sessions` | Conversation history |
-| GET | `/audit` | Full query audit log |
+| POST | `/contradictions/run`, `/gaps/run`, `/questions/run`, `/insights/run` | Recompute that feature now (otherwise the cached result is returned) |
+| POST | `/brief` | 3-sentence summary of the whole collection |
+| GET | `/health` | Liveness check (`{"status": "ok"}`) |
+
+Conversation history is kept in Redis per `session_id`, and every answer is written to the `audit_logs` table. Neither has its own endpoint.
 
 ---
 
@@ -867,7 +961,7 @@ pip install -r requirements.txt
 Open the `.env` file and make sure it has your GROQ API key:
 ```env
 GROQ_API_KEY=your_groq_api_key_here
-GROQ_MODEL=llama3-70b-8192
+GROQ_MODEL=openai/gpt-oss-120b
 REDIS_URL=redis://localhost:6379
 DATABASE_URL=sqlite:///./data/db/documind.db
 EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
@@ -879,6 +973,13 @@ UPLOAD_DIR=data/uploads
 INDEX_DIR=data/indexes
 DB_DIR=data/db
 ```
+
+> **Pick a model your key can use.** GROQ retires models over time. `llama3-70b-8192` and
+> `llama-3.3-70b-versatile` both returned `404 model_not_found` on one key, and every AI step
+> (answers, summaries, gaps, contradictions, insights) failed while upload and search still
+> worked. List what your key can see with
+> `curl -s https://api.groq.com/openai/v1/models -H "Authorization: Bearer $GROQ_API_KEY"`
+> and set `GROQ_MODEL` to one of them. The default in `app/config.py` is only a fallback.
 
 #### Step 4 — Create Data Directories
 ```bash
@@ -979,8 +1080,13 @@ The sidebar should show **● API Online** (green) — if it shows **● API Off
 4. Watch the progress bar go 0% → 100% (takes 5-30s depending on PDF size)
 5. Once indexed (green checkmark), type a question in the chat
 6. You should get a streamed answer with citations (page numbers + text snippets)
-7. Click **⚡ Contradictions** tab → **Scan for Contradictions**
+7. Click **⚡ Contradictions** tab → **🔄 Re-scan Contradictions**. This needs **at least 2
+   different PDFs** (different file names). With one PDF the tab says so. Zero results is a
+   valid answer when the documents agree.
 8. Click **💡 Smart Questions** tab → **Generate Smart Questions**
+
+> Click **⬆ Upload & Index** once per batch. The file box empties itself after a successful
+> upload, so the same files cannot be sent twice.
 
 ---
 
@@ -995,6 +1101,43 @@ The sidebar should show **● API Online** (green) — if it shows **● API Off
 | Tesseract not found | Install Tesseract and add to system PATH |
 | Port 8000 already in use | `uvicorn app.main:app --reload --port 8001` and update `BACKEND_URL` in `.env` |
 | SQLite database error | Run `mkdir -p data/db` to create the directory |
+| Answers, gaps or summaries fail with `404 model_not_found` | The `GROQ_MODEL` in `.env` was retired. Pick a current one (see the note under Step 3) and restart the backend and worker |
+| A large PDF takes minutes to index | A 487-page book takes about 2.5 minutes. Check progress with `docker compose logs worker`. Do not click Upload again: that queues a duplicate |
+| Red icon on a file in the uploader | The page was open from before a restart. Hard-refresh (Ctrl+Shift+R) and add the file again |
+
+---
+
+## Running the Tests
+
+`tests/test_index_reliability.py` covers the index consistency work: concurrent adds, stale
+copies after a delete, atomic writes, the cross-process lock, and rebuilding without
+re-embedding. It needs Redis reachable (the lock uses it), so run it inside the backend
+container. The `tests/` folder is not copied into the image and pytest is not installed, so
+the file is piped in and runs with the standard `unittest` runner:
+
+```bash
+docker compose exec -T backend python -W ignore - < tests/test_index_reliability.py
+```
+
+Expected ending: `Ran 12 tests` and `OK`.
+
+---
+
+## Known Limitations
+
+- **Keyword search splits on whitespace only.** "FDA," will not match "FDA". Fixing it means
+  re-indexing existing documents.
+- **Streaming is simulated.** The whole answer is generated first, then replayed word by word.
+- **The confidence number measures evidence match, not correctness.**
+- **Contradictions compare every pair of documents.** Fine for a handful, quadratic for many.
+- **Timeline years** come from the file name or upload date when the text has none.
+- **Slide decks give less to work with.** Pages with a few words make weak passages for the
+  contradiction detector and for citations.
+- **SQLite is single-writer.** Use PostgreSQL (`DATABASE_URL`) for production.
+- **Chat history in Redis** can lose an update if two requests hit the same session at the
+  same instant.
+- **Sidebar polling blocks the page.** While an upload is running the sidebar re-checks every
+  1.5 s, so other clicks can lag until it finishes.
 
 ---
 
