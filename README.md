@@ -406,7 +406,7 @@ Output in Streamlit (shown in dashboard on first load):
 │                          │  → multipart POST        │  → Celery jobs  │
 ├──────────────────────────┼─────────────────────────┼─────────────────┤
 │  Progress bar            │  polls GET /jobs/{id}   │  0–100% status  │
-│                          │  every 1s via st.empty() │  from Celery   │
+│                          │  every 2s (st.fragment)  │  from Celery   │
 ├──────────────────────────┼─────────────────────────┼─────────────────┤
 │  User asks question      │  st.chat_input()        │  POST /query    │
 │                          │  → stream=True           │  → live SSE    │
@@ -1194,8 +1194,8 @@ python -m unittest tests.test_answer_format tests.test_stream_client tests.test_
 - **SQLite is single-writer.** Use PostgreSQL (`DATABASE_URL`) for production.
 - **Chat history in Redis** can lose an update if two requests hit the same session at the
   same instant.
-- **Sidebar polling blocks the page.** While an upload is running the sidebar re-checks every
-  1.5 s, so other clicks can lag until it finishes.
+- **Upload progress is checked every 2 s, not pushed.** It runs in a Streamlit fragment, so the
+  rest of the page stays responsive, but a finished job can show up to 2 s late.
 
 ---
 

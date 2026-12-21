@@ -306,6 +306,42 @@ _init_state()
 
 
 # ── Sidebar ──────────────────────────────────────────────────────────────────
+@st.fragment(run_every=2)
+def _upload_progress():
+    """Sidebar progress bars. Polls every 2 s; when a job ends, refreshes the whole page once."""
+    st.markdown('<div class="section-label">⏳ Processing</div>', unsafe_allow_html=True)
+    still_running = []
+    finished      = False
+
+    for job in st.session_state["upload_jobs"]:
+        status = api.get_job_status(job["job_id"])
+        pct    = status.get("progress", 0)
+        stage  = status.get("status", "queued")
+
+        if stage == "completed":
+            finished = True
+            _get_docs.clear()
+            st.toast(f"✓ {job['filename']} is indexed", icon="✅")
+        elif stage == "failed":
+            finished = True
+            st.session_state["failed_uploads"].append({
+                "filename": job["filename"],
+                "error":    status.get("error", "processing failed"),
+            })
+        else:
+            st.markdown(
+                f'<span class="dot-processing">⟳</span> {esc(job["filename"])}',
+                unsafe_allow_html=True,
+            )
+            st.progress(pct / 100, text=f"{pct}% — {status.get('stage','…')}")
+            still_running.append(job)
+
+    st.session_state["upload_jobs"] = still_running
+    if finished:
+        # new documents / errors live outside this fragment, so redraw the page once
+        st.rerun()
+
+
 with st.sidebar:
     # Logo + status — single row, no columns to avoid wrapping
     online = _is_online()
@@ -386,39 +422,10 @@ with st.sidebar:
             st.rerun()
 
     # ── Upload Progress ──────────────────────────────────────────────────────
+    # A fragment re-runs on its own timer, so polling never restarts (or blocks)
+    # the rest of the page: tabs, chat and buttons stay usable while indexing.
     if st.session_state["upload_jobs"]:
-        st.markdown('<div class="section-label">⏳ Processing</div>', unsafe_allow_html=True)
-        still_running = []
-
-        for job in st.session_state["upload_jobs"]:
-            status = api.get_job_status(job["job_id"])
-            pct    = status.get("progress", 0)
-            stage  = status.get("status", "queued")
-
-            if stage == "completed":
-                st.markdown(
-                    f'<span class="dot-indexed">✓</span> {esc(job["filename"])}',
-                    unsafe_allow_html=True,
-                )
-                _get_docs.clear()
-            elif stage == "failed":
-                st.session_state["failed_uploads"].append({
-                    "filename": job["filename"],
-                    "error":    status.get("error", "processing failed"),
-                })
-            else:
-                st.markdown(
-                    f'<span class="dot-processing">⟳</span> {esc(job["filename"])}',
-                    unsafe_allow_html=True,
-                )
-                st.progress(pct / 100, text=f"{pct}% — {status.get('stage','…')}")
-                still_running.append(job)
-
-        st.session_state["upload_jobs"] = still_running
-
-        if still_running:
-            time.sleep(1.5)
-            st.rerun()
+        _upload_progress()
 
     if st.session_state["failed_uploads"]:
         for f in st.session_state["failed_uploads"]:
