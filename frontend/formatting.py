@@ -1,0 +1,206 @@
+"""
+Turn the model's answer text into safe HTML for the chat bubble.
+
+The model writes light markdown and LaTeX (`*italic*`, `* bullets`, `\\(a \\perp b\\)`).
+Streamlit shows that text as-is inside our own HTML bubble, so without this the user
+sees raw asterisks and backslashes. This module renders:
+
+    **bold**  *italic*  `code`  # headings  - / * / 1. lists (nested)
+    \\( inline math \\) and \\[ display math \\]  (as readable text, not LaTeX)
+    [1] [2, 3] citation markers (small superscripts that match the source cards)
+
+Everything is HTML-escaped FIRST, so text from the model or from a PDF can never
+inject markup. The result is ONE line with no blank lines and no indentation, because
+Streamlit's markdown parser ends an HTML block at a blank line.
+
+No Streamlit import here, so it can be unit-tested on its own.
+"""
+import html
+import re
+
+# ── LaTeX -> readable text ──────────────────────────────────────────────────
+
+_SYMBOLS = {
+    # order matters: longer names first (handled by sorting below)
+    "rightarrow": "→", "to": "→", "leftarrow": "←", "leftrightarrow": "↔",
+    "Rightarrow": "⇒", "Leftarrow": "⇐", "Leftrightarrow": "⇔",
+    "mid": "∣", "perp": "⊥", "in": "∈", "notin": "∉", "times": "×", "cdot": "·",
+    "leq": "≤", "le": "≤", "geq": "≥", "ge": "≥", "neq": "≠", "ne": "≠",
+    "approx": "≈", "sim": "∼", "equiv": "≡", "propto": "∝", "pm": "±",
+    "sum": "Σ", "prod": "Π", "int": "∫", "infty": "∞", "emptyset": "∅", "partial": "∂",
+    "cup": "∪", "cap": "∩", "subset": "⊂", "subseteq": "⊆", "supset": "⊃",
+    "forall": "∀", "exists": "∃", "land": "∧", "wedge": "∧", "lor": "∨", "vee": "∨",
+    "neg": "¬", "lnot": "¬", "ldots": "…", "dots": "…", "cdots": "…", "ell": "ℓ",
+    "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε",
+    "varepsilon": "ε", "theta": "θ", "lambda": "λ", "mu": "μ", "pi": "π",
+    "rho": "ρ", "sigma": "σ", "tau": "τ", "phi": "φ", "varphi": "φ", "psi": "ψ",
+    "omega": "ω", "eta": "η", "kappa": "κ", "nu": "ν", "xi": "ξ", "zeta": "ζ",
+    "Delta": "Δ", "Sigma": "Σ", "Omega": "Ω", "Theta": "Θ", "Phi": "Φ", "Gamma": "Γ",
+    "Lambda": "Λ", "Pi": "Π", "Psi": "Ψ",
+}
+_SYMBOL_RE = re.compile(r"\\(" + "|".join(sorted(_SYMBOLS, key=len, reverse=True)) + r")(?![A-Za-z])")
+
+_WRAPPERS = re.compile(
+    r"\\(?:text|textbf|textit|mathrm|mathbf|mathit|mathcal|mathbb|mathsf|operatorname|boldsymbol|bm)\s*\{([^{}]*)\}"
+)
+_FRAC   = re.compile(r"\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}")
+_SUB_B  = re.compile(r"_\{([^{}]*)\}")
+_SUP_B  = re.compile(r"\^\{([^{}]*)\}")
+_SUB_1  = re.compile(r"_([A-Za-z0-9])")
+_SUP_1  = re.compile(r"\^([A-Za-z0-9*'])")
+_SUP_STAR = re.compile(r"\^\*")
+# arrows and relations read best with one space on each side ("i → m ← j", "a ⫫ b ∣ S")
+_RELATIONS = re.compile(r"\s*([→←↔⇒⇐⇔≤≥≠≈∼≡∝∈∉⊂⊆⊃⊥⫫∣])\s*")
+
+
+def _frac_part(x: str) -> str:
+    """Parenthesise a fraction part only when it is more than a single token."""
+    return x if re.fullmatch(r"[A-Za-z0-9]+", x) else f"({x})"
+
+
+def _tex_to_html(tex: str) -> str:
+    """Best-effort readable rendering of a LaTeX fragment (already HTML-escaped)."""
+    t = tex.strip()
+    t = t.replace("\\perp\\!\\!\\!\\perp", "⫫").replace("\\perp \\!\\!\\! \\perp", "⫫")
+    t = _WRAPPERS.sub(r"\1", t)
+    t = _FRAC.sub(lambda m: f"{_frac_part(m.group(1))}/{_frac_part(m.group(2))}", t)
+    t = _SYMBOL_RE.sub(lambda m: _SYMBOLS[m.group(1)], t)
+    t = _RELATIONS.sub(r" \1 ", t)
+    t = re.sub(r"\\(?:left|right|big|Big|bigg|Bigg)\b\s*", "", t)
+    t = re.sub(r"\\!", "", t)                        # negative thin space: nothing to show
+    t = re.sub(r"\\[,;: ]", " ", t)                  # other spacing commands: one space
+    t = t.replace("\\{", "{").replace("\\}", "}").replace("\\\\", " ")
+    t = _SUP_STAR.sub("<sup>*</sup>", t)
+    t = _SUB_B.sub(r"<sub>\1</sub>", t)
+    t = _SUP_B.sub(r"<sup>\1</sup>", t)
+    t = _SUB_1.sub(r"<sub>\1</sub>", t)
+    t = _SUP_1.sub(r"<sup>\1</sup>", t)
+    t = re.sub(r"\\([A-Za-z]+)", r"\1", t)          # unknown macro: keep its name, drop the backslash
+    t = t.replace("{", "").replace("}", "")
+    return re.sub(r"\s+", " ", t).strip()
+
+
+_MATH = re.compile(r"\\\((.+?)\\\)|\\\[(.+?)\\\]", re.S)
+
+_MATH_OPEN  = '<span style="font-family:Georgia,\'Times New Roman\',serif;font-style:italic;color:#E2E8F0;">'
+_MATH_CLOSE = "</span>"
+
+# private-use characters mark a protected span so the markdown rules never touch it
+_PH_OPEN, _PH_CLOSE = "\ue000", "\ue001"
+
+# ── inline markdown ─────────────────────────────────────────────────────────
+
+_BOLD      = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+_ITALIC    = re.compile(r"(?<![\w*])\*(?=[^\s*])([^*\n]+?)(?<=[^\s*])\*(?![\w*])")
+_CODE      = re.compile(r"`([^`\n]+)`")
+_CITE      = re.compile(r"\[(\d{1,2}(?:\s*,\s*\d{1,2})*)\]")
+_STRAY_OPEN  = re.compile(r"(?<![\w*])\*+(?=\w)")      # *word   (unmatched opener)
+_STRAY_CLOSE = re.compile(r"(?<=\w)\*+(?![\w*])")      # word*   (unmatched closer)
+
+_CITE_HTML = r'<sup style="color:#00D4FF;font-weight:700;">[\1]</sup>'
+
+
+def _inline(text: str) -> str:
+    text = _CODE.sub(r'<code style="background:#0F1320;padding:1px 5px;border-radius:4px;">\1</code>', text)
+    text = _BOLD.sub(r"<b>\1</b>", text)
+    text = _ITALIC.sub(r"<i>\1</i>", text)
+    text = _CITE.sub(_CITE_HTML, text)
+    # whatever asterisks are left are unmatched emphasis markers, not content
+    text = _STRAY_OPEN.sub("", text)
+    text = _STRAY_CLOSE.sub("", text)
+    return text
+
+
+# ── block structure ─────────────────────────────────────────────────────────
+
+_BULLET   = re.compile(r"^(\s*)[*\-•]\s+(.*)$")
+_NUMBERED = re.compile(r"^(\s*)(\d{1,3})[.)]\s+(.*)$")
+_HEADING  = re.compile(r"^\s*#{1,6}\s+(.*)$")
+
+_UL_OPEN = '<ul style="margin:4px 0 6px 0;padding-left:20px;">'
+_OL_OPEN = '<ol style="margin:4px 0 6px 0;padding-left:22px;"{start}>'
+_LI_OPEN = '<li style="margin:2px 0;">'
+
+
+def format_answer(text: str) -> str:
+    """Escaped, lightly-formatted HTML for one answer. Never raises on odd input."""
+    if not text:
+        return ""
+
+    out = html.escape(str(text), quote=True).strip()
+
+    # 1. math -> placeholders (so '*' and '_' inside formulas survive the markdown rules)
+    maths: list = []
+
+    def _stash(m):
+        maths.append(_MATH_OPEN + _tex_to_html(m.group(1) if m.group(1) is not None else m.group(2)) + _MATH_CLOSE)
+        return f"{_PH_OPEN}{len(maths) - 1}{_PH_CLOSE}"
+
+    out = _MATH.sub(_stash, out)
+
+    # 2. line by line: headings, lists (nested by indentation), paragraphs
+    html_parts: list = []
+    stack: list = []                     # [(indent, "ul" | "ol")]
+    para: list = []                      # consecutive plain lines -> one paragraph
+
+    def _close_to(indent: int):
+        while stack and stack[-1][0] > indent:
+            html_parts.append(f"</li></{stack.pop()[1]}>")
+
+    def _flush_para():
+        if para:
+            html_parts.append('<div style="margin:0 0 8px 0;">' + "<br>".join(_inline(p) for p in para) + "</div>")
+            para.clear()
+
+    def _close_all():
+        _close_to(-1)
+
+    for raw in out.split("\n"):
+        line = raw.rstrip()
+        if not line.strip():
+            _flush_para()
+            _close_all()
+            continue
+
+        head = _HEADING.match(line)
+        bullet = _BULLET.match(line)
+        number = None if bullet else _NUMBERED.match(line)
+
+        if head:
+            _flush_para(); _close_all()
+            html_parts.append(f'<div style="font-weight:700;margin:6px 0 4px 0;">{_inline(head.group(1))}</div>')
+        elif bullet or number:
+            _flush_para()
+            m, tag = (bullet, "ul") if bullet else (number, "ol")
+            indent = len(m.group(1).expandtabs(4))
+            item_text = m.group(2) if bullet else m.group(3)
+            # a numbered list interrupted by a blank line keeps its numbers ("2." stays "2.")
+            start = f' start="{int(m.group(2))}"' if number and int(m.group(2)) != 1 else ""
+            open_tag = _UL_OPEN if tag == "ul" else _OL_OPEN.format(start=start)
+            if stack and indent < stack[-1][0]:
+                _close_to(indent)
+            if stack and indent == stack[-1][0]:
+                if stack[-1][1] == tag:
+                    html_parts.append("</li>")                       # sibling item
+                else:
+                    html_parts.append(f"</li></{stack.pop()[1]}>")   # list type changed
+                    stack.append((indent, tag))
+                    html_parts.append(open_tag)
+            else:
+                stack.append((indent, tag))                           # deeper (or first) level
+                html_parts.append(open_tag)
+            html_parts.append(_LI_OPEN + _inline(item_text))
+        elif stack and (len(line) - len(line.lstrip())) > stack[-1][0]:
+            html_parts.append("<br>" + _inline(line.strip()))         # continuation of a list item
+        else:
+            _close_all()
+            para.append(line.strip())
+
+    _flush_para()
+    _close_all()
+
+    result = "".join(html_parts)
+
+    # 3. put the math back
+    result = re.sub(f"{_PH_OPEN}(\\d+){_PH_CLOSE}", lambda m: maths[int(m.group(1))], result)
+    return result

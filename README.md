@@ -774,6 +774,10 @@ full upload from about 458 s to 147 s.
 - **The UI escapes everything.** Text from PDFs and from the model is HTML-escaped before it
   is placed in the page. `[1]`, `[2]` markers stay in the answer as small superscripts that
   match the numbered source cards.
+- **Answers render cleanly.** The model writes markdown and LaTeX, which used to show as raw
+  `*asterisks*` and `\(a \perp b\)`. `frontend/formatting.py` renders bold, italics, headings,
+  nested bullet and numbered lists, and converts formulas to readable text (`a ⫫ b ∣ S`,
+  `i → m ← j`, subscripts). Anything left over, such as an unmatched `*`, is removed.
 
 ---
 
@@ -805,6 +809,7 @@ DocuMind/
 │
 ├── frontend/
 │   ├── app.py                        # the whole Streamlit UI (sidebar + 7 tabs)
+│   ├── formatting.py                 # renders an answer as safe HTML (markdown + LaTeX)
 │   └── api_client.py                 # every HTTP call to the backend, with timeouts
 │
 ├── app/
@@ -860,7 +865,8 @@ DocuMind/
 │       └── tasks.py                  # ingest_pdf + gaps / contradictions / source guide
 │
 ├── tests/
-│   └── test_index_reliability.py     # 16 tests: index consistency + keyword tokenizer
+│   ├── test_index_reliability.py     # 16 tests: index consistency + keyword tokenizer
+│   └── test_answer_format.py         # 19 tests: how answers are rendered in the chat
 │
 ├── data/
 │   ├── uploads/                      # raw PDFs
@@ -1128,6 +1134,13 @@ docker compose exec -T backend python -W ignore - < tests/test_index_reliability
 ```
 
 Expected ending: `Ran 16 tests` and `OK`.
+
+The answer renderer has its own tests (19) and needs nothing but Python, so run them from the
+project folder:
+
+```bash
+python -m unittest tests.test_answer_format -v
+```
 
 ---
 

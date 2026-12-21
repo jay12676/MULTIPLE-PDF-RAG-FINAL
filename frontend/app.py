@@ -1,5 +1,4 @@
 import html as _html
-import re as _re
 import time
 import uuid
 
@@ -7,6 +6,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from api_client import api
+from formatting import format_answer
 
 
 @st.cache_data(ttl=8, show_spinner=False)
@@ -526,21 +526,6 @@ tab_chat, tab_docs, tab_contra, tab_gaps, tab_questions, tab_insights, tab_timel
 # TAB 1 — CHAT  (ChatGPT-style)
 # ════════════════════════════════════════════════════════════════════════════
 
-def _format_answer(text: str) -> str:
-    """
-    Escape the answer, keep the [n] citation markers (as small superscripts so the
-    reader can match each claim to its source card), and render light markdown
-    (**bold**, line breaks).
-    """
-    out = esc(text).strip()
-    out = _re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", out)
-    out = _re.sub(
-        r"\[(\d{1,2})\]",
-        r'<sup style="color:#00D4FF;font-weight:700;">[\1]</sup>',
-        out,
-    )
-    return out.replace("\n", "<br>")
-
 with tab_chat:
 
     # ── pre-fill from follow-up button click ─────────────────────────────────
@@ -574,7 +559,7 @@ with tab_chat:
 
                 # ── Assistant reply ───────────────────────────────────────────
                 else:
-                    clean_text = _format_answer(msg["content"])
+                    clean_text = format_answer(msg["content"])
                     st.markdown(
                         f'<div class="assistant-bubble">{clean_text}</div>',
                         unsafe_allow_html=True,

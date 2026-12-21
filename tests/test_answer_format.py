@@ -1,0 +1,151 @@
+"""
+Tests for frontend/formatting.py (how an answer is rendered in the chat bubble).
+
+Needs nothing but Python, run from the project root:
+
+    python -m unittest tests.test_answer_format -v
+"""
+import re
+import unittest
+
+from frontend.formatting import format_answer
+
+
+def _visible(html: str) -> str:
+    """The text a reader sees: tags removed."""
+    return re.sub(r"<[^>]+>", "", html)
+
+
+class AnswerFormatTests(unittest.TestCase):
+
+    def test_italic_asterisks_become_italics(self):
+        out = format_answer("Pearl's *Causality* is a treatise.")
+        self.assertIn("<i>Causality</i>", out)
+        self.assertNotIn("*", out)
+
+    def test_bold_and_italic_together(self):
+        out = format_answer("**Scope** and *purpose* of the book")
+        self.assertIn("<b>Scope</b>", out)
+        self.assertIn("<i>purpose</i>", out)
+        self.assertNotIn("*", out)
+
+    def test_star_and_dash_bullets_become_a_list(self):
+        for text in ("* one\n* two\n* three", "- one\n- two\n- three"):
+            out = format_answer(text)
+            self.assertEqual(out.count("<li"), 3, text)
+            self.assertEqual(out.count("<ul"), 1)
+            self.assertEqual(_visible(out), "onetwothree")
+
+    def test_heading_line_followed_directly_by_bullets(self):
+        out = format_answer("**Scope and purpose**  \n- first point [2].\n- second point [3].")
+        self.assertIn("<b>Scope and purpose</b>", out)
+        self.assertEqual(out.count("<li"), 2)
+        self.assertNotIn("- ", _visible(out))
+
+    def test_nested_lists_are_balanced(self):
+        out = format_answer("1. **Start** here\n2. Then test\n   * size 0\n   * size 1\n3. Finish")
+        self.assertEqual(out.count("<li"), 5)
+        self.assertEqual(out.count("<ol"), 1)
+        self.assertEqual(out.count("<ul"), 1)
+        for tag in ("ul", "ol", "li"):
+            self.assertEqual(out.count(f"<{tag}"), out.count(f"</{tag}>"), tag)
+        self.assertNotIn("*", out)
+
+    def test_numbered_list_split_by_a_blank_line_keeps_its_numbers(self):
+        out = format_answer("1. first\n\n2. second\n\n3. third")
+        self.assertIn('start="2"', out)
+        self.assertIn('start="3"', out)
+        self.assertNotIn('start="1"', out)
+
+    def test_hash_headings(self):
+        out = format_answer("## Summary\nText here")
+        self.assertNotIn("#", out)
+        self.assertIn("Summary", out)
+
+    def test_latex_becomes_readable_text(self):
+        out = format_answer(r"A set \(Z\) d-separates \(X\) from \(Y\) when \(i\rightarrow m\leftarrow j\).")
+        vis = _visible(out)
+        self.assertNotIn("\\", out)
+        self.assertIn("i → m ← j", vis)
+        self.assertIn("A set Z d-separates X from Y", vis)
+
+    def test_conditional_independence_symbol_and_subscripts(self):
+        out = format_answer(r"If \(a \perp\!\!\!\perp b \mid S_{ab}\) then delete the edge.")
+        self.assertIn("⫫", out)
+        self.assertIn("<sub>ab</sub>", out)
+        self.assertNotIn("\\", out)
+        self.assertNotIn("perp", out)
+
+    def test_math_keeps_its_own_asterisk_and_underscores(self):
+        out = format_answer(r"The optimum \(X^*\) and \(a_i * b_i\) are fine, and *this* is italic.")
+        self.assertIn("<sup>*</sup>", out)
+        self.assertIn("a<sub>i</sub> * b<sub>i</sub>", out)
+        self.assertIn("<i>this</i>", out)
+
+    def test_display_math_and_fractions(self):
+        out = format_answer("Result:\n\\[ \\frac{a+b}{2} \\leq \\alpha \\]\ndone")
+        self.assertNotIn("\\", out)
+        self.assertIn("(a+b)/2 ≤ α", _visible(out))
+
+    def test_html_is_escaped_so_nothing_can_be_injected(self):
+        out = format_answer("<script>alert(1)</script> **x** <img src=x onerror=alert(1)>")
+        self.assertNotIn("<script", out)
+        self.assertNotIn("<img", out)
+        self.assertIn("&lt;script&gt;", out)
+        self.assertIn("<b>x</b>", out)
+
+    def test_math_cannot_inject_html_either(self):
+        out = format_answer(r"\(<b onmouseover=alert(1)>x</b>\)")
+        self.assertNotIn("<b onmouseover", out)
+
+    def test_citation_markers_stay_as_superscripts(self):
+        out = format_answer("Claim one [1]. Claim two [2, 3]. Both [4][5].")
+        self.assertEqual(out.count('<sup style="color:#00D4FF'), 4)
+        vis = _visible(out)
+        for marker in ("[1]", "[2, 3]", "[4]", "[5]"):
+            self.assertIn(marker, vis)
+
+    def test_unmatched_asterisks_are_removed_but_real_ones_stay(self):
+        self.assertNotIn("*", format_answer("*Causality is hard"))
+        self.assertNotIn("*", format_answer("the term Causality* appears"))
+        self.assertIn("2 * 3", format_answer("compute 2 * 3 here"))
+
+    def test_output_is_one_line_with_no_blank_lines(self):
+        out = format_answer("Para one.\n\nPara two.\n\n* a\n* b\n\n1. x\n2. y")
+        self.assertNotIn("\n", out)
+
+    def test_paragraphs_and_line_breaks(self):
+        out = format_answer("line one\nline two\n\nsecond paragraph")
+        self.assertIn("line one<br>line two", out)
+        self.assertEqual(out.count("<div"), 2)
+
+    def test_empty_and_odd_input_never_raise(self):
+        self.assertEqual(format_answer(""), "")
+        self.assertEqual(format_answer(None), "")
+        for odd in ("*", "**", "* ", "\\(", "\\(\\)", "[", "[1", "`", "1.", "#", "\\[ \\]", "\ue000 0 \ue001"):
+            format_answer(odd)
+
+    def test_real_model_answers_have_no_stray_markup(self):
+        """Answers saved from the live model (skipped if the sample files are not present)."""
+        import glob
+        import os
+        folder = os.environ.get("ANSWER_SAMPLES", "")
+        files = glob.glob(os.path.join(folder, "answer*.md")) if folder else []
+        if not files:
+            self.skipTest("set ANSWER_SAMPLES to a folder of answer*.md files")
+        for path in files:
+            with open(path, encoding="utf-8") as f:
+                out = format_answer(f.read())
+            vis = _visible(out)
+            self.assertNotIn("\\(", vis, path)
+            self.assertNotIn("\\)", vis, path)
+            self.assertNotIn("\\", vis, path)
+            self.assertNotRegex(vis, r"(?<!\w)\*|\*(?!\w)", path)
+            self.assertNotIn("**", vis, path)
+            self.assertNotRegex(out, r"(?m)^\s*[*-] ", path)
+            for tag in ("ul", "ol", "li", "div"):
+                self.assertEqual(out.count(f"<{tag}"), out.count(f"</{tag}>"), f"{path} {tag}")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
