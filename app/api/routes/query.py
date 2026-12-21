@@ -9,7 +9,9 @@ from pydantic import BaseModel
 
 from app.config import settings
 from app.memory.session_manager import session_manager
-from app.reasoning.qa_graph import qa_chain
+from app.reasoning.nodes.formatter_node import formatter_node
+from app.reasoning.nodes.reasoning_node import compute_confidence, stream_answer
+from app.reasoning.qa_graph import prepare_chain, qa_chain
 from app.storage.db import SessionLocal
 from app.storage import models
 
@@ -34,8 +36,9 @@ def query(req: QueryRequest):
     """
     Run the full RAG pipeline for a user question and stream the answer.
 
-    Streaming format (Server-Sent Events):
-      data: {"type": "token",    "content": "word "}   ← one per word
+    Streaming format (Server-Sent Events), sent live while the pipeline runs:
+      data: {"type": "status",   "stage": "searching" | "reasoning" | "sources"}
+      data: {"type": "token",    "content": "..."}     <- as the model writes it
       data: {"type": "metadata", "citations": [...], "confidence": 0.87, ...}
       data: [DONE]
 
@@ -66,48 +69,25 @@ def query(req: QueryRequest):
         "follow_up_questions":  [],
     }
 
-    # 3. Run LangGraph (decompose → retrieve → aggregate → reason → format)
-    try:
-        result = qa_chain.invoke(initial_state)
-    except groq.RateLimitError as e:
-        error_msg = _rate_limit_message(str(e))
-        logger.warning(f"Groq rate limit hit: {e}")
-        if req.stream:
-            return StreamingResponse(
-                _stream_error(error_msg),
-                media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            )
-        return {"answer": error_msg, "citations": [], "confidence": 0.0, "follow_up_questions": []}
-    except Exception as e:
-        logger.error(f"Query pipeline failed: {e}", exc_info=True)
-        # Surface Groq rate limit that may be wrapped inside LangChain exceptions
-        err_str = str(e)
-        if "rate_limit" in err_str.lower() or "429" in err_str:
-            error_msg = _rate_limit_message(err_str)
-        else:
-            error_msg = "⚠️ **Server error.** Something went wrong while answering your question. Please try again shortly."
-        if req.stream:
-            return StreamingResponse(
-                _stream_error(error_msg),
-                media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            )
-        return {"answer": error_msg, "citations": [], "confidence": 0.0, "follow_up_questions": []}
-
-    # 4. Save turn to session memory
-    session_manager.add_turn(req.session_id, req.question, result["final_answer"])
-
-    # 5. Save to audit log
-    _save_audit(req, result)
-
-    # 6. Return streaming or JSON response
+    # 3a. Streaming: the pipeline runs INSIDE the response generator so the
+    #     browser receives words while the model is still writing them.
     if req.stream:
         return StreamingResponse(
-            _stream(result),
+            _stream_live(req, initial_state),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    # 3b. Non-streaming JSON: run LangGraph (decompose > retrieve > aggregate > reason > format)
+    try:
+        result = qa_chain.invoke(initial_state)
+    except Exception as e:
+        logger.error(f"Query pipeline failed: {e}", exc_info=True)
+        return {"answer": _error_message(e), "citations": [], "confidence": 0.0, "follow_up_questions": []}
+
+    # 4. Save turn to session memory, then the audit log
+    session_manager.add_turn(req.session_id, req.question, result["final_answer"])
+    _save_audit(req, result)
 
     return {
         "answer":              result["final_answer"],
@@ -119,28 +99,62 @@ def query(req: QueryRequest):
 
 # ── Streaming generator ─────────────────────────────────────────────────────
 
-async def _stream(result: dict):
-    """
-    Yields the answer word-by-word first (so Streamlit renders it live),
-    then yields one final chunk with citations + metadata.
-    """
-    answer = result.get("final_answer", "")
+def _sse(payload: dict) -> str:
+    return f"data: {json.dumps(payload)}\n\n"
 
-    # Stream answer tokens
-    words = answer.split(" ")
-    for i, word in enumerate(words):
-        token = word if i == 0 else f" {word}"
-        yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
 
-    # Send structured metadata as the last chunk
-    metadata = {
-        "type":                "metadata",
-        "citations":           result.get("citations", []),
-        "confidence":          result.get("confidence", 0.0),
-        "follow_up_questions": result.get("follow_up_questions", []),
-    }
-    yield f"data: {json.dumps(metadata)}\n\n"
-    yield "data: [DONE]\n\n"
+def _stream_live(req: QueryRequest, state: dict):
+    """
+    Runs the whole pipeline and yields Server-Sent Events as it goes.
+
+    A plain (sync) generator on purpose: Starlette iterates it in a worker
+    thread, so the blocking retrieval / LLM calls never freeze the event loop.
+
+    Order of events: status(searching) -> status(reasoning) -> token... ->
+    status(sources) -> metadata -> [DONE]. If anything fails mid-way the error
+    is sent as a final token (the response has already started, so it cannot be
+    an HTTP error) and nothing is saved to memory or the audit log.
+    """
+    parts: list = []
+    try:
+        yield _sse({"type": "status", "stage": "searching"})
+        state = prepare_chain.invoke(state)
+
+        yield _sse({"type": "status", "stage": "reasoning"})
+        for kind, text in stream_answer(state):
+            if kind == "token":
+                parts.append(text)
+                yield _sse({"type": "token", "content": text})
+
+        answer = "".join(parts)
+        if not answer.strip():
+            raise RuntimeError("The model returned an empty answer.")
+
+        # Citations, exact quotes and follow-ups need the finished answer.
+        yield _sse({"type": "status", "stage": "sources"})
+        state = formatter_node({**state, "final_answer": answer})
+        state["confidence"] = compute_confidence(state["retrieved_chunks"])
+
+        yield _sse({
+            "type":                "metadata",
+            "citations":           state.get("citations", []),
+            "confidence":          state["confidence"],
+            "follow_up_questions": state.get("follow_up_questions", []),
+        })
+        yield "data: [DONE]\n\n"
+    except Exception as e:
+        logger.error(f"Streaming query failed: {e}", exc_info=True)
+        # Tell the UI to discard what it showed so far: a partial answer must not
+        # look like a finished one.
+        yield _sse({"type": "token", "content": _error_message(e), "replace": bool(parts)})
+        yield _sse({"type": "metadata", "citations": [], "confidence": 0.0, "follow_up_questions": []})
+        yield "data: [DONE]\n\n"
+        return
+
+    # Only a fully finished answer is remembered and audited.
+    state["final_answer"] = answer
+    session_manager.add_turn(req.session_id, req.question, answer)
+    _save_audit(req, state)
 
 
 # ── Error helpers ───────────────────────────────────────────────────────────
@@ -154,11 +168,12 @@ def _rate_limit_message(error_str: str) -> str:
     )
 
 
-async def _stream_error(message: str):
-    """Stream a single error token so the frontend renders it as a chat bubble."""
-    yield f"data: {json.dumps({'type': 'token', 'content': message})}\n\n"
-    yield f"data: {json.dumps({'type': 'metadata', 'citations': [], 'confidence': 0.0, 'follow_up_questions': []})}\n\n"
-    yield "data: [DONE]\n\n"
+def _error_message(e: Exception) -> str:
+    """User-facing text for a failed query (rate limit vs. anything else)."""
+    err_str = str(e)
+    if isinstance(e, groq.RateLimitError) or "rate_limit" in err_str.lower() or "429" in err_str:
+        return _rate_limit_message(err_str)
+    return "⚠️ **Server error.** Something went wrong while answering your question. Please try again shortly."
 
 
 # ── Audit log ───────────────────────────────────────────────────────────────

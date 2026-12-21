@@ -8,7 +8,7 @@ Needs nothing but Python, run from the project root:
 import re
 import unittest
 
-from frontend.formatting import format_answer
+from frontend.formatting import format_answer, trim_partial
 
 
 def _visible(html: str) -> str:
@@ -145,6 +145,39 @@ class AnswerFormatTests(unittest.TestCase):
             self.assertNotRegex(out, r"(?m)^\s*[*-] ", path)
             for tag in ("ul", "ol", "li", "div"):
                 self.assertEqual(out.count(f"<{tag}"), out.count(f"</{tag}>"), f"{path} {tag}")
+
+
+class PartialStreamTests(unittest.TestCase):
+    """Text that is still being written must never flash raw symbols."""
+
+    def test_unfinished_inline_formula_is_cut(self):
+        self.assertEqual(trim_partial("A and B are independent \\(a \\perp"), "A and B are independent ")
+
+    def test_finished_formula_is_kept(self):
+        t = "so \\(a \\perp b\\) holds"
+        self.assertEqual(trim_partial(t), t)
+
+    def test_unfinished_display_formula_is_cut(self):
+        self.assertEqual(trim_partial("result: \\[x = "), "result: ")
+
+    def test_unfinished_citation_marker_is_cut(self):
+        self.assertEqual(trim_partial("as shown [2, "), "as shown ")
+        self.assertEqual(trim_partial("as shown ["), "as shown ")
+        self.assertEqual(trim_partial("as shown [2]"), "as shown [2]")
+
+    def test_trailing_backslash_is_cut(self):
+        self.assertEqual(trim_partial("value \\"), "value ")
+
+    def test_plain_text_and_empty_unchanged(self):
+        self.assertEqual(trim_partial("Plain text."), "Plain text.")
+        self.assertEqual(trim_partial(""), "")
+
+    def test_every_prefix_of_a_real_answer_renders_without_raw_latex(self):
+        answer = "Two nodes are d-separated if \\(a \\perp\\!\\!\\!\\perp b \\mid S\\) [1, 2] and *also* **this**."
+        for i in range(len(answer) + 1):
+            vis = _visible(format_answer(trim_partial(answer[:i])))
+            self.assertNotIn("\\(", vis, answer[:i])
+            self.assertNotIn("\\[", vis, answer[:i])
 
 
 if __name__ == "__main__":

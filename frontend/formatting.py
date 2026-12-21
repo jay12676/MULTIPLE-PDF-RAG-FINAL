@@ -204,3 +204,19 @@ def format_answer(text: str) -> str:
     # 3. put the math back
     result = re.sub(f"{_PH_OPEN}(\\d+){_PH_CLOSE}", lambda m: maths[int(m.group(1))], result)
     return result
+
+
+def trim_partial(text: str) -> str:
+    """
+    Text that is still being written can end mid-formula or mid-citation
+    (a lone "\\(", or "[2,"). Rendering that would flicker raw symbols,
+    so cut the unfinished tail; the next chunk completes it.
+    """
+    if not text:
+        return ""
+    for opener, closer in (("\\(", "\\)"), ("\\[", "\\]")):
+        i = text.rfind(opener)
+        if i != -1 and text.find(closer, i) == -1:
+            text = text[:i]
+    text = re.sub(r"\[[\d,\s]*$", "", text)
+    return text.rstrip("\\")

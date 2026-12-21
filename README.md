@@ -409,7 +409,7 @@ Output in Streamlit (shown in dashboard on first load):
 │                          │  every 1s via st.empty() │  from Celery   │
 ├──────────────────────────┼─────────────────────────┼─────────────────┤
 │  User asks question      │  st.chat_input()        │  POST /query    │
-│                          │  → stream=True           │  → SSE tokens  │
+│                          │  → stream=True           │  → live SSE    │
 ├──────────────────────────┼─────────────────────────┼─────────────────┤
 │  Contradictions tab      │  GET /contradictions    │  returns list   │
 │                          │  on tab open             │  from DB        │
@@ -637,16 +637,22 @@ question, not whether the answer is correct.
 ### Phase 5: Response — Stream to UI
 
 ```
-GROQ writes the full answer → FastAPI replays it word by word as SSE → Streamlit
-After the answer arrives:
+GROQ writes the answer → FastAPI forwards each piece as SSE the moment it arrives → Streamlit
+paints it into the chat bubble as it grows. Status events ("Searching…", "Reading the
+evidence…", "Adding sources…") fill the quiet moments.
+When the answer has finished:
   citations    → st.expander() per source
   confidence   → st.progress()
   follow_ups   → st.button() per suggestion
   audit entry  → written to DB silently (stores the real chunk_ids used)
 ```
 
-> The streaming is simulated: the backend finishes the whole answer first, then sends it
-> in small pieces. The UI shows a typing indicator until the answer is ready.
+> The streaming is real. `/query` runs retrieval first (decompose → retrieve → aggregate,
+> about 2–3 s), then forwards GROQ's tokens as they are written. Sources, exact quotes,
+> confidence and follow-ups need the finished answer, so they arrive in a final `metadata`
+> event after the text. If the model fails mid-answer, the UI replaces the partial text with
+> an error and nothing is saved to memory or the audit log; only a complete answer is.
+> Events: `status` (searching / reasoning / sources), `token`, `metadata`, then `[DONE]`.
 > `/query` and `/upload` are ordinary `def` routes, so FastAPI runs them in worker threads
 > and a slow question does not block `/health` or other requests.
 
@@ -875,8 +881,10 @@ DocuMind/
 │
 ├── tests/
 │   ├── test_index_reliability.py     # 16 tests: index consistency + keyword tokenizer
-│   ├── test_answer_format.py         # 19 tests: how answers are rendered in the chat
-│   └── test_doc_year.py              # 17 tests: how a document's year is detected
+│   ├── test_answer_format.py         # 26 tests: how answers are rendered in the chat
+│   ├── test_doc_year.py              # 17 tests: how a document's year is detected
+│   ├── test_streaming.py             # 7 tests: the live /query stream (order, errors, saving)
+│   └── test_stream_client.py         # 6 tests: the frontend's stream reader
 │
 ├── data/
 │   ├── uploads/                      # raw PDFs
@@ -1145,12 +1153,19 @@ docker compose exec -T backend python -W ignore - < tests/test_index_reliability
 
 Expected ending: `Ran 16 tests` and `OK`.
 
-The answer renderer has its own tests (19) and needs nothing but Python, so run them from the
-project folder:
+The streaming endpoint has its own 7 tests (event order, mid-answer failures, what gets
+saved). They use fake model output, so no GROQ call is made, but they import the backend, so
+run them in the container too:
 
 ```bash
-python -m unittest tests.test_answer_format -v
-python -m unittest tests.test_doc_year -v        # the timeline's year detector, 17 tests
+docker compose exec -T backend python -W ignore - < tests/test_streaming.py
+```
+
+The answer renderer (26 tests), the stream reader (6) and the year detector (17) need nothing
+but Python, so run them from the project folder:
+
+```bash
+python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year -v
 ```
 
 ---
@@ -1163,7 +1178,9 @@ python -m unittest tests.test_doc_year -v        # the timeline's year detector,
 - **A word that is in every chunk scores 0 in keyword search.** This is how the `rank_bm25`
   library behaves on a very small project (a few chunks). Semantic search is unaffected, and it
   does not happen on real documents.
-- **Streaming is simulated.** The whole answer is generated first, then replayed word by word.
+- **The sources arrive after the text.** The answer streams live, but citations, quotes and
+  follow-ups are built from the finished answer, so the "Adding sources…" step takes a few
+  seconds at the end (longer for answers with many citations).
 - **The confidence number measures evidence match, not correctness.**
 - **Contradictions compare every pair of documents.** Fine for a handful, quadratic for many.
 - **Timeline years are a best guess from the first pages.** They come from copyright and

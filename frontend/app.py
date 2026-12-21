@@ -6,7 +6,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from api_client import api
-from formatting import format_answer
+from formatting import format_answer, trim_partial
 
 
 @st.cache_data(ttl=8, show_spinner=False)
@@ -223,6 +223,14 @@ div[data-testid="stHorizontalBlock"] .stButton > button:hover {
     border: none;
     border-top: 1px solid #1E2535;
     margin: 12px 0;
+}
+
+/* ── Live answer status line ── */
+.stream-status {
+    color: #6C63FF;
+    font-size: 0.75rem;
+    margin: 2px 0 6px 6px;
+    opacity: 0.85;
 }
 
 /* ── Chat bubble animations ── */
@@ -534,6 +542,7 @@ with tab_chat:
     # ════════════════════════════════════════════════════════════════════════
     # MESSAGE AREA — scrollable container (messages grow upward from bottom)
     # ════════════════════════════════════════════════════════════════════════
+    chat_box = None
     if not st.session_state["messages"]:
         st.markdown("""
         <div class="empty-state">
@@ -679,32 +688,74 @@ with tab_chat:
         # 1. Store user message immediately
         st.session_state["messages"].append({"role": "user", "content": question})
 
-        # 2. Show typing dots while waiting for backend
-        typing_slot = st.empty()
-        typing_slot.markdown(
+        # 2. Live area: the question, then the answer growing word by word.
+        #    (Inside the chat box when it exists, so the answer appears in place.)
+        live_parent = chat_box if chat_box is not None else st.container()
+        with live_parent:
+            st.markdown(
+                f'<div class="user-bubble">{esc(question)}</div>',
+                unsafe_allow_html=True,
+            )
+            live_slot = st.empty()
+
+        dots = (
             '<div class="typing-indicator">'
             '<div class="typing-dot"></div>'
             '<div class="typing-dot"></div>'
             '<div class="typing-dot"></div>'
-            '</div>',
-            unsafe_allow_html=True,
+            '</div>'
         )
+        stage_text = {
+            "searching": "Searching your documents…",
+            "reasoning": "Reading the evidence…",
+            "sources":   "Adding sources…",
+        }
 
-        # 3. Query backend
+        def _paint(text: str, stage: str):
+            note = f'<div class="stream-status">{stage_text.get(stage, "")}</div>' if stage else ""
+            if text:
+                live_slot.markdown(
+                    f'<div class="assistant-bubble">{format_answer(trim_partial(text))}</div>{note}',
+                    unsafe_allow_html=True,
+                )
+            else:
+                live_slot.markdown(dots + note, unsafe_allow_html=True)
+
+        # 3. Query backend and paint tokens as they arrive
         full_answer = ""
         metadata    = {}
+        stage       = "searching"
+        _paint("", stage)
         try:
             response = api.query_stream(
                 question,
                 st.session_state["project_id"],
                 st.session_state["session_id"],
             )
-            full_answer, metadata = api.parse_stream(response)
+            last_paint = 0.0
+            for event in api.iter_stream(response):
+                kind = event.get("type")
+                if kind == "status":
+                    stage = event.get("stage", stage)
+                    _paint(full_answer, stage)
+                elif kind == "token":
+                    if event.get("replace"):
+                        full_answer = ""
+                    full_answer += event.get("content", "")
+                    # repaint at most ~12x/second so long answers stay smooth
+                    if time.time() - last_paint > 0.08:
+                        _paint(full_answer, stage if stage == "reasoning" else "")
+                        last_paint = time.time()
+                elif kind == "metadata":
+                    metadata = event
         except Exception as e:
-            full_answer = f"⚠️ Backend unreachable. Make sure FastAPI is running.\n\n`{e}`"
+            if full_answer:
+                full_answer += f"\n\n⚠️ The connection dropped before the answer finished. `{e}`"
+            else:
+                full_answer = f"⚠️ Backend unreachable. Make sure FastAPI is running.\n\n`{e}`"
 
-        # 4. Clear typing indicator, save reply, rerun to render cleanly
-        typing_slot.empty()
+        # 4. Save the reply, then rerun so it renders with sources and confidence
+        live_slot.empty()
         st.session_state["messages"].append({
             "role":    "assistant",
             "content": full_answer,

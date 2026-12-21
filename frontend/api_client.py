@@ -116,41 +116,33 @@ class APIClient:
             timeout=120,
         )
 
-    def parse_stream(self, response) -> tuple[str, dict]:
+    @staticmethod
+    def _error_events(response):
+        """Events for a non-200 reply (the stream never started)."""
+        status = response.status_code
+        try:
+            body = response.text or ""
+        except Exception:
+            body = ""
+        low = body.lower()
+        if status == 429 or "rate_limit" in low or "ratelimit" in low or (status == 500 and ("rate" in low or "429" in body)):
+            text = ("⚠️ **Rate limit reached.** The AI model has hit its daily token limit. "
+                    "Please wait a few minutes and try again.")
+        else:
+            text = (f"⚠️ **Server error ({status}).** Something went wrong on the backend. "
+                    "Please try again shortly.")
+        yield {"type": "token", "content": text, "replace": True}
+
+    def iter_stream(self, response):
         """
-        Reads a streaming response and returns:
-          (full_answer_text, metadata_dict)
-        metadata contains: citations, confidence, follow_up_questions
+        Yields the server's events as they arrive:
+          {"type": "status",   "stage": "searching" | "reasoning" | "sources"}
+          {"type": "token",    "content": "...", "replace": bool?}
+          {"type": "metadata", "citations": [...], "confidence": 0.87, ...}
         """
-        # Handle non-200 responses before attempting SSE parsing
         if not response.ok:
-            status = response.status_code
-            try:
-                body = response.text or ""
-            except Exception:
-                body = ""
-
-            # Groq rate limit surfaced as 500 from the backend
-            if status == 429 or "rate_limit" in body.lower() or "ratelimit" in body.lower():
-                return (
-                    "⚠️ **Rate limit reached.** The AI model has hit its daily token limit. "
-                    "Please wait a few minutes and try again.",
-                    {},
-                )
-            if status == 500 and ("rate" in body.lower() or "429" in body):
-                return (
-                    "⚠️ **Rate limit reached.** The AI model has hit its daily token limit. "
-                    "Please wait a few minutes and try again.",
-                    {},
-                )
-            return (
-                f"⚠️ **Server error ({status}).** Something went wrong on the backend. "
-                "Please try again shortly.",
-                {},
-            )
-
-        full_answer = ""
-        metadata    = {}
+            yield from self._error_events(response)
+            return
 
         for line in response.iter_lines():
             if not line:
@@ -160,16 +152,28 @@ class APIClient:
                 continue
             payload = line[6:]
             if payload == "[DONE]":
-                break
+                return
             try:
-                chunk = json.loads(payload)
-                if chunk.get("type") == "token":
-                    full_answer += chunk.get("content", "")
-                elif chunk.get("type") == "metadata":
-                    metadata = chunk
+                yield json.loads(payload)
             except json.JSONDecodeError:
                 pass
 
+    def parse_stream(self, response) -> tuple[str, dict]:
+        """
+        Reads a whole streaming response and returns:
+          (full_answer_text, metadata_dict)
+        metadata contains: citations, confidence, follow_up_questions
+        """
+        full_answer = ""
+        metadata    = {}
+        for event in self.iter_stream(response):
+            kind = event.get("type")
+            if kind == "token":
+                if event.get("replace"):
+                    full_answer = ""
+                full_answer += event.get("content", "")
+            elif kind == "metadata":
+                metadata = event
         return full_answer, metadata
 
     # ── Unique Features ─────────────────────────────────────────────────

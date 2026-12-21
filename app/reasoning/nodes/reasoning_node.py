@@ -20,13 +20,8 @@ _SYSTEM = """You are a precise document analysis assistant.
 - Be concise, accurate, and factual."""
 
 
-def reasoning_node(state: QAState) -> QAState:
-    """
-    Node 4 — GROQ LLM reads the aggregated evidence and writes the answer.
-
-    Includes the last 3 conversation turns so follow-up questions
-    like "What about the second one?" have context.
-    """
+def build_messages(state: QAState) -> list:
+    """System prompt + last 3 turns of history + the evidence/question message."""
     # Last 3 turns of conversation (6 messages: 3 user + 3 assistant)
     history = state.get("conversation_history", [])[-6:]
 
@@ -42,26 +37,54 @@ def reasoning_node(state: QAState) -> QAState:
             f"Answer using ONLY the evidence above. Cite sources with [number]."
         ),
     })
+    return messages
 
-    response = _llm.invoke(messages)
 
-    # Confidence from top-3 reranker scores.
-    # ms-marco cross-encoder outputs raw logits in range roughly [-10, +10].
-    # We linearly normalise to [0.05, 0.99] so low-relevance docs show low
-    # confidence and high-relevance docs show high confidence.
-    chunks = state["retrieved_chunks"]
-    if chunks:
-        top_scores = sorted([c.score for c in chunks], reverse=True)[:3]
-        avg_logit  = sum(top_scores) / len(top_scores)
-        # Clamp to [-10, +10] then map to [0.05, 0.99]
-        clamped    = max(-10.0, min(10.0, avg_logit))
-        confidence = round(0.05 + (clamped + 10.0) / 20.0 * 0.94, 2)
-    else:
-        confidence = 0.05
+def compute_confidence(chunks) -> float:
+    """
+    Confidence from top-3 reranker scores.
+    ms-marco cross-encoder outputs raw logits in range roughly [-10, +10].
+    We linearly normalise to [0.05, 0.99] so low-relevance docs show low
+    confidence and high-relevance docs show high confidence.
+    """
+    if not chunks:
+        return 0.05
+    top_scores = sorted([c.score for c in chunks], reverse=True)[:3]
+    avg_logit  = sum(top_scores) / len(top_scores)
+    clamped    = max(-10.0, min(10.0, avg_logit))
+    return round(0.05 + (clamped + 10.0) / 20.0 * 0.94, 2)
+
+
+def stream_answer(state: QAState):
+    """
+    Streams the answer from the LLM as it is written.
+
+    Yields ("thinking", None) when the model starts its private reasoning
+    (not part of the answer) and ("token", text) for each piece of the real answer.
+    """
+    thinking_sent = False
+    for chunk in _llm.stream(build_messages(state)):
+        text = chunk.content
+        if text:
+            yield "token", text
+        elif not thinking_sent and chunk.additional_kwargs.get("reasoning_content"):
+            thinking_sent = True
+            yield "thinking", None
+
+
+def reasoning_node(state: QAState) -> QAState:
+    """
+    Node 4 — GROQ LLM reads the aggregated evidence and writes the answer.
+
+    Includes the last 3 conversation turns so follow-up questions
+    like "What about the second one?" have context.
+    (The streaming endpoint calls stream_answer() directly instead.)
+    """
+    response = _llm.invoke(build_messages(state))
 
     return {
         **state,
         "final_answer": response.content,
-        "confidence":   confidence,
+        "confidence":   compute_confidence(state["retrieved_chunks"]),
         "iterations":   state.get("iterations", 0) + 1,
     }

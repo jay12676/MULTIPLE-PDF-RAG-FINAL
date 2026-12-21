@@ -28,5 +28,27 @@ def build_qa_graph():
     return graph.compile()
 
 
-# Compiled graph — imported and used by the query endpoint
+def build_prepare_graph():
+    """Retrieval half only (decompose -> retrieve -> aggregate).
+
+    The streaming endpoint runs this, then streams the LLM answer itself and
+    finishes with the formatter, so the user sees words as they are written.
+    """
+    graph = StateGraph(QAState)
+
+    graph.add_node("decompose", query_decomposer)
+    graph.add_node("retrieve",  retriever_node)
+    graph.add_node("aggregate", aggregator_node)
+
+    graph.set_entry_point("decompose")
+
+    graph.add_edge("decompose", "retrieve")
+    graph.add_edge("retrieve",  "aggregate")
+    graph.add_edge("aggregate", END)
+
+    return graph.compile()
+
+
+# Compiled graphs — imported and used by the query endpoint
 qa_chain = build_qa_graph()
+prepare_chain = build_prepare_graph()
