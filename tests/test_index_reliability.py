@@ -159,6 +159,62 @@ class BM25StoreTests(_IsolatedIndexDir):
         self.assertEqual([c for c, _ in s.search(self.pid, "one", top_k=5)], ["c1"])
 
 
+class BM25TokenizerTests(_IsolatedIndexDir):
+
+    def test_tokenizer_drops_punctuation_and_keeps_compounds(self):
+        from app.storage.bm25_store import tokenize
+        toks = tokenize("The FDA, (DAG) approved ICD-10 and d-separation. Pearl\u2019s \ufb01nding was 18.5%.")
+        for want in ("fda", "dag", "icd-10", "icd", "10", "d-separation", "separation",
+                     "pearl", "finding", "18.5", "18", "5"):
+            self.assertIn(want, toks)
+        for bad in ("fda,", "(dag)", "s", "pearl\u2019s"):
+            self.assertNotIn(bad, toks)
+
+    def test_bare_word_matches_punctuated_text(self):
+        """The reported bug: 'FDA' must find a chunk that says 'FDA,' or '(FDA)'."""
+        from app.storage.bm25_store import BM25Store
+        s = BM25Store()
+        s.add(self.pid,
+              ["The FDA, however, disagreed.", "Approved by the (FDA) in 2020.", "Plain FDA text",
+               "unrelated one", "unrelated two", "unrelated three", "unrelated four"],
+              ["c1", "c2", "c3", "c4", "c5", "c6", "c7"])
+        for query in ("FDA", "FDA,", "(FDA)", "fda"):
+            got = {c for c, _ in s.search(self.pid, query, top_k=10)}
+            self.assertEqual(got, {"c1", "c2", "c3"}, f"query {query!r}")
+
+    def test_old_index_is_upgraded_without_mixing_token_formats(self):
+        import pickle
+        from rank_bm25 import BM25Okapi
+        from app.storage.bm25_store import BM25Store, TOKENIZER_VERSION
+
+        texts = {f"c{i}": t for i, t in enumerate(
+            ["The FDA, however, disagreed.", "alpha beta", "gamma delta", "kappa lambda",
+             "sigma tau", "omega psi"], start=1)}
+        # an index exactly as the old code saved it: whitespace tokens, no version key
+        corpus = [t.lower().split() for t in texts.values()]
+        store = BM25Store()
+        with open(store._store_path(self.pid), "wb") as f:
+            pickle.dump({"index": BM25Okapi(corpus), "chunk_ids": list(texts), "corpus": corpus}, f)
+
+        self.assertTrue(store.is_outdated(self.pid))
+        # until upgraded it behaves exactly as before, and new chunks use the same format
+        self.assertEqual([c for c, _ in store.search(self.pid, "alpha", top_k=5)], ["c2"])
+        self.assertEqual(store.search(self.pid, "FDA", top_k=5), [])           # the old bug
+        store.add(self.pid, ["new FDA, note"], ["c7"])
+        self.assertEqual(store._versions[self.pid], 1, "an old index must not mix token formats")
+
+        texts["c7"] = "new FDA, note"
+        self.assertEqual(store.rebuild(self.pid, texts), 7)
+        self.assertFalse(store.is_outdated(self.pid))
+        self.assertEqual({c for c, _ in store.search(self.pid, "FDA", top_k=5)}, {"c1", "c7"})
+
+        # the upgrade is persisted, and another process sees the new version
+        other = BM25Store()
+        self.assertFalse(other.is_outdated(self.pid))
+        self.assertEqual(other._versions[self.pid], TOKENIZER_VERSION)
+        self.assertEqual({c for c, _ in other.search(self.pid, "(FDA)", top_k=5)}, {"c1", "c7"})
+
+
 class ProjectLockTests(unittest.TestCase):
 
     def test_lock_excludes_other_processes(self):
@@ -198,6 +254,42 @@ class ProjectLockTests(unittest.TestCase):
 
 
 class RebuildTests(_IsolatedIndexDir):
+
+    def test_rebuild_upgrades_an_outdated_keyword_index(self):
+        """Deleting a document on an old index must re-tokenise it, not keep the old tokens."""
+        import pickle
+        from rank_bm25 import BM25Okapi
+        from app.storage import models
+        from app.storage.bm25_store import bm25_store
+        from app.storage.db import SessionLocal
+        from app.storage.index_rebuild import rebuild_project_indexes
+        from app.storage.vector_store import vector_store
+
+        db = SessionLocal()
+        try:
+            d = models.Document(doc_id=f"{self.pid}-d", project_id=self.pid, filename="d.pdf", status="indexed")
+            db.add(d); db.commit()
+            texts = ["The FDA, however, disagreed.", "alpha beta", "gamma delta", "kappa lambda", "sigma tau"]
+            ids = [f"{self.pid}-c{i}" for i in range(5)]
+            db.add_all([models.Chunk(chunk_id=c, doc_id=d.doc_id, project_id=self.pid, page_number=1,
+                                     level=3, text=t, word_count=3) for c, t in zip(ids, texts)])
+            db.commit()
+            vector_store.add_batch(self.pid, _unit_vectors(5), ids); vector_store.flush(self.pid)
+
+            corpus = [t.lower().split() for t in texts]
+            with open(bm25_store._store_path(self.pid), "wb") as f:       # old-format index on disk
+                pickle.dump({"index": BM25Okapi(corpus), "chunk_ids": ids, "corpus": corpus}, f)
+            bm25_store._versions.pop(self.pid, None); bm25_store._mtimes.pop(self.pid, None)
+            self.assertTrue(bm25_store.is_outdated(self.pid))
+
+            self.assertEqual(rebuild_project_indexes(db, self.pid), 5)
+            self.assertFalse(bm25_store.is_outdated(self.pid))
+            self.assertEqual([c for c, _ in bm25_store.search(self.pid, "FDA", top_k=5)], [ids[0]])
+        finally:
+            db.query(models.Chunk).filter_by(project_id=self.pid).delete()
+            db.query(models.Document).filter_by(project_id=self.pid).delete()
+            db.commit(); db.close()
+            vector_store.delete_project(self.pid); bm25_store.delete_project(self.pid)
 
     def test_rebuild_drops_deleted_chunks_and_refreshes_positions(self):
         from app.storage import models

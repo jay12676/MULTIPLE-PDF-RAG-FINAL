@@ -1,14 +1,56 @@
 import logging
 import os
 import pickle
+import re
 import threading
-from typing import List, Set, Tuple
+import unicodedata
+from typing import Callable, Dict, List, Set, Tuple
 
 from rank_bm25 import BM25Okapi
 
 from app.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+# Bump this whenever tokenize() changes. An index saved with an older version is
+# detected on load and re-tokenised from the chunk text kept in SQLite.
+TOKENIZER_VERSION = 2
+
+_WORD     = re.compile(r"\w+(?:[-./]\w+)*")      # a word, optionally joined by - . /
+_JOINERS  = re.compile(r"[-./]")
+_POSSESSIVE = re.compile(r"(?<=\w)['\u2019]s\b")
+
+
+def tokenize(text: str) -> List[str]:
+    """
+    Split text into BM25 tokens.
+
+    The old tokenizer was `text.lower().split()`, which left punctuation glued to
+    words: "FDA," and "(DAG)" were different tokens from "FDA" and "DAG", so a query
+    for the bare word missed every chunk where it sat next to a comma, a full stop
+    or a bracket (13-30% of chunks for ordinary words, 87% for "(DAG)").
+
+      - Unicode is normalised first, so PDF ligatures match ("\ufb01nding" -> "finding")
+      - lower-cased, punctuation dropped, possessives removed ("Pearl's" -> "pearl")
+      - words joined by - . / keep the whole term AND each part, so both
+        "d-separation" and "separation" match, and "ICD-10", "18.5", "U.S." stay exact
+    """
+    text = unicodedata.normalize("NFKC", text).casefold()
+    text = _POSSESSIVE.sub("", text)
+    tokens: List[str] = []
+    for m in _WORD.finditer(text):
+        word = m.group()
+        parts = [p for p in _JOINERS.split(word) if p]
+        if len(parts) > 1:
+            tokens.append(word)
+        tokens.extend(parts)
+    return tokens
+
+
+def _legacy_tokenize(text: str) -> List[str]:
+    """The version-1 tokenizer. Only used to stay consistent with an old index until it is upgraded."""
+    return text.lower().split()
 
 
 def _file_signature(path: str) -> tuple:
@@ -53,6 +95,8 @@ class BM25Store:
         self._corpus: dict[str, List[List[str]]] = {}
         # signature of the pickle as last loaded/saved — detects other processes' writes
         self._mtimes: dict[str, float] = {}
+        # project_id → tokenizer version the stored corpus was built with
+        self._versions: dict[str, int] = {}
         self._mutex = threading.RLock()
 
     # ------------------------------------------------------------------
@@ -76,11 +120,14 @@ class BM25Store:
         with self._mutex:
             self._load(project_id)
 
+            # Use the tokenizer the stored corpus was built with, so one index never
+            # mixes two token formats (an outdated index is upgraded by rebuild()).
+            tokenizer = self._tokenizer_for(project_id)
             existing = set(self._chunk_ids[project_id])
             for text, cid in zip(texts, chunk_ids):
                 if cid in existing:
                     continue
-                tokens = self._tokenize(text)
+                tokens = tokenizer(text)
                 if tokens:
                     self._corpus[project_id].append(tokens)
                     self._chunk_ids[project_id].append(cid)
@@ -119,6 +166,39 @@ class BM25Store:
             self._save(project_id)
             return seen
 
+    def is_outdated(self, project_id: str) -> bool:
+        """True if this project's keyword index was built with an older tokenizer."""
+        with self._mutex:
+            self._load(project_id)
+            return (bool(self._corpus.get(project_id))
+                    and self._versions.get(project_id, TOKENIZER_VERSION) != TOKENIZER_VERSION)
+
+    def rebuild(self, project_id: str, texts: Dict[str, str]) -> int:
+        """
+        Re-tokenise the whole project from `texts` ({chunk_id: text}) with the current
+        tokenizer. No embedding is involved. Callers hold project_lock(project_id).
+        Returns the number of chunks indexed.
+        """
+        with self._mutex:
+            corpus: List[List[str]] = []
+            ids: List[str] = []
+            for cid, text in texts.items():
+                tokens = tokenize(text)
+                if tokens:
+                    corpus.append(tokens)
+                    ids.append(cid)
+
+            if not corpus:
+                self.delete_project(project_id)
+                return 0
+
+            self._chunk_ids[project_id] = ids
+            self._corpus[project_id]    = corpus
+            self._indexes[project_id]   = BM25Okapi(corpus)
+            self._versions[project_id]  = TOKENIZER_VERSION
+            self._save(project_id)
+            return len(ids)
+
     # ------------------------------------------------------------------
     # Read
     # ------------------------------------------------------------------
@@ -137,11 +217,12 @@ class BM25Store:
             self._load(project_id)
             index = self._indexes.get(project_id)
             chunk_ids = self._chunk_ids[project_id]
+            tokenizer = self._tokenizer_for(project_id)
 
         if index is None:
             return []
 
-        tokenized_query = self._tokenize(query)
+        tokenized_query = tokenizer(query)
         scores = index.get_scores(tokenized_query)
 
         # sort indices by score descending, keep top_k
@@ -166,6 +247,7 @@ class BM25Store:
             self._chunk_ids.pop(project_id, None)
             self._corpus.pop(project_id, None)
             self._mtimes.pop(project_id, None)
+            self._versions.pop(project_id, None)
 
             path = self._store_path(project_id)
             if os.path.exists(path):
@@ -175,9 +257,11 @@ class BM25Store:
     # Private helpers
     # ------------------------------------------------------------------
 
-    def _tokenize(self, text: str) -> List[str]:
-        """Simple whitespace tokenizer + lowercase."""
-        return text.lower().split()
+    def _tokenizer_for(self, project_id: str) -> Callable[[str], List[str]]:
+        """The tokenizer that matches how this project's stored corpus was built."""
+        if self._versions.get(project_id, TOKENIZER_VERSION) == TOKENIZER_VERSION:
+            return tokenize
+        return _legacy_tokenize
 
     def _store_path(self, project_id: str) -> str:
         dir_path = os.path.join(settings.INDEX_DIR, project_id)
@@ -189,6 +273,7 @@ class BM25Store:
         self._chunk_ids[project_id] = []
         self._corpus[project_id]    = []
         self._mtimes[project_id]    = -1
+        self._versions[project_id]  = TOKENIZER_VERSION
 
     def _load(self, project_id: str):
         """
@@ -213,6 +298,8 @@ class BM25Store:
                 self._indexes[project_id]   = data["index"]
                 self._chunk_ids[project_id] = data["chunk_ids"]
                 self._corpus[project_id]    = data["corpus"]
+                # files written before versioning used the whitespace tokenizer (version 1)
+                self._versions[project_id]  = data.get("tokenizer", 1)
                 self._mtimes[project_id]    = current_mtime
         elif project_id in self._indexes and self._mtimes.get(project_id, -1) != -1:
             # Loaded/saved before, but the file is gone: another process deleted the
@@ -233,6 +320,7 @@ class BM25Store:
                         "index":     self._indexes[project_id],
                         "chunk_ids": self._chunk_ids[project_id],
                         "corpus":    self._corpus[project_id],
+                        "tokenizer": self._versions.get(project_id, TOKENIZER_VERSION),
                     },
                     f,
                 )

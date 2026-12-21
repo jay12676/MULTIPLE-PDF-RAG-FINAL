@@ -60,10 +60,15 @@ def rebuild_project_indexes(db: Session, project_id: str) -> int:
         db.commit()
 
         # ── Keywords: same idea ─────────────────────────────────────────────
-        kept = bm25_store.retain(project_id, set(texts))
-        lacking = [cid for cid in texts if cid not in kept]
-        if lacking:
-            bm25_store.add(project_id, [texts[c] for c in lacking], lacking)
+        if bm25_store.is_outdated(project_id):
+            # Built with an older tokenizer: re-tokenise from the stored text (no embedding)
+            n = bm25_store.rebuild(project_id, texts)
+            logger.info(f"[rebuild] {project_id}: keyword index re-tokenised ({n} chunks)")
+        else:
+            kept = bm25_store.retain(project_id, set(texts))
+            lacking = [cid for cid in texts if cid not in kept]
+            if lacking:
+                bm25_store.add(project_id, [texts[c] for c in lacking], lacking)
 
         logger.info(f"[rebuild] {project_id}: indexes now hold {len(rows)} chunk(s)")
         return len(rows)

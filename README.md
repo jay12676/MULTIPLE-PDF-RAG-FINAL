@@ -764,6 +764,13 @@ full upload from about 458 s to 147 s.
   model. It says how well the retrieved text matched the question. It is not a guarantee
   that the answer is right. The contradiction cards show the judge's own rating, which is
   only a rough guide.
+- **Keyword search ignores punctuation.** The tokenizer lower-cases, normalises PDF ligatures,
+  drops punctuation and possessives, and keeps compound terms whole *and* split ("d-separation"
+  matches "d-separation" and "separation"; "ICD-10" and "18.5" stay exact). The old whitespace
+  tokenizer missed 13-30% of the chunks containing an ordinary word, and 87% for "(DAG)", because
+  "FDA," and "(DAG)" were different tokens from "FDA" and "DAG". An index built with the old
+  tokenizer is detected by a version stamp and re-tokenised from the stored chunk text at
+  startup (no re-embedding, well under a second).
 - **The UI escapes everything.** Text from PDFs and from the model is HTML-escaped before it
   is placed in the page. `[1]`, `[2]` markers stay in the answer as small superscripts that
   match the numbered source cards.
@@ -823,7 +830,7 @@ DocuMind/
 │   │
 │   ├── storage/
 │   │   ├── vector_store.py           # FAISS HNSW per project, atomic writes
-│   │   ├── bm25_store.py             # BM25 per project, atomic writes
+│   │   ├── bm25_store.py             # BM25 per project, punctuation-aware tokenizer
 │   │   ├── index_rebuild.py          # one shared rebuild (re-uses stored vectors)
 │   │   ├── locks.py                  # per-project Redis lock for index writers
 │   │   ├── db.py                     # SQLAlchemy setup
@@ -853,7 +860,7 @@ DocuMind/
 │       └── tasks.py                  # ingest_pdf + gaps / contradictions / source guide
 │
 ├── tests/
-│   └── test_index_reliability.py     # 12 tests for the index consistency work
+│   └── test_index_reliability.py     # 16 tests: index consistency + keyword tokenizer
 │
 ├── data/
 │   ├── uploads/                      # raw PDFs
@@ -1109,9 +1116,10 @@ The sidebar should show **● API Online** (green) — if it shows **● API Off
 
 ## Running the Tests
 
-`tests/test_index_reliability.py` covers the index consistency work: concurrent adds, stale
-copies after a delete, atomic writes, the cross-process lock, and rebuilding without
-re-embedding. It needs Redis reachable (the lock uses it), so run it inside the backend
+`tests/test_index_reliability.py` covers the index consistency work (concurrent adds, stale
+copies after a delete, atomic writes, the cross-process lock, rebuilding without
+re-embedding) and the keyword tokenizer (punctuation, compound terms, and the upgrade of an
+old index). It needs Redis reachable (the lock uses it), so run it inside the backend
 container. The `tests/` folder is not copied into the image and pytest is not installed, so
 the file is piped in and runs with the standard `unittest` runner:
 
@@ -1119,14 +1127,18 @@ the file is piped in and runs with the standard `unittest` runner:
 docker compose exec -T backend python -W ignore - < tests/test_index_reliability.py
 ```
 
-Expected ending: `Ran 12 tests` and `OK`.
+Expected ending: `Ran 16 tests` and `OK`.
 
 ---
 
 ## Known Limitations
 
-- **Keyword search splits on whitespace only.** "FDA," will not match "FDA". Fixing it means
-  re-indexing existing documents.
+- **Words split by a PDF line break stay split.** A word hyphenated across two lines
+  ("con- troversy") is indexed as two fragments, so a search for the whole word misses it.
+  Semantic search still finds the passage.
+- **A word that is in every chunk scores 0 in keyword search.** This is how the `rank_bm25`
+  library behaves on a very small project (a few chunks). Semantic search is unaffected, and it
+  does not happen on real documents.
 - **Streaming is simulated.** The whole answer is generated first, then replayed word by word.
 - **The confidence number measures evidence match, not correctness.**
 - **Contradictions compare every pair of documents.** Fine for a handful, quadratic for many.

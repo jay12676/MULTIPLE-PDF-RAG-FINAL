@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.storage.db import create_tables, SessionLocal
 from app.storage import models
+from app.storage.bm25_store import bm25_store
 from app.storage.index_rebuild import rebuild_project_indexes
 from app.api.routes import upload, documents, jobs, query
 from app.api.routes import contradictions, gaps, questions, insights, timeline, brief
@@ -33,6 +34,7 @@ async def startup():
     """Create DB tables and sync DB with files on disk."""
     create_tables()
     _sync_deleted_files()
+    _upgrade_keyword_indexes()
 
 
 def _sync_deleted_files():
@@ -56,6 +58,25 @@ def _sync_deleted_files():
                 rebuild_project_indexes(db, pid)
     except Exception as e:
         logger.error(f"[sync] Startup sync failed: {e}")
+        db.rollback()
+    finally:
+        db.close()
+
+
+def _upgrade_keyword_indexes():
+    """
+    One-time upgrade: keyword indexes built with the old whitespace tokenizer are
+    re-tokenised from the chunk text in SQLite. No re-embedding; takes well under a
+    second per project. Projects that are already current are skipped.
+    """
+    db = SessionLocal()
+    try:
+        for (pid,) in db.query(models.Chunk.project_id).distinct().all():
+            if bm25_store.is_outdated(pid):
+                logger.info(f"[upgrade] re-tokenising keyword index for project {pid}")
+                rebuild_project_indexes(db, pid)
+    except Exception as e:
+        logger.error(f"[upgrade] Keyword index upgrade failed: {e}")
         db.rollback()
     finally:
         db.close()
