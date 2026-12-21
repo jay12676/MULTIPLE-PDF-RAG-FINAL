@@ -1,14 +1,12 @@
 import json
 import os
 
-import numpy as np
 from fastapi import APIRouter, HTTPException
 
 from app.storage.db import SessionLocal
 from app.storage import models
-from app.storage.vector_store import vector_store
-from app.storage.bm25_store import bm25_store
-from app.ingestion.embedder import embedder
+from app.storage.index_rebuild import rebuild_project_indexes
+from app.storage.locks import project_lock
 
 router = APIRouter()
 
@@ -47,33 +45,15 @@ def list_documents(project_id: str):
         )
 
         # ── Live sync: remove records for files deleted from disk ────────
-        removed_any = False
-        for doc in list(docs):
-            if doc.file_path and not os.path.exists(doc.file_path):
-                db.query(models.SourceGuide).filter_by(doc_id=doc.doc_id).delete()
-                db.delete(doc)
-                docs.remove(doc)
-                removed_any = True
-
-        if removed_any:
-            db.commit()
-            # Rebuild indexes so deleted content is no longer searchable
-            vector_store.delete_project(project_id)
-            bm25_store.delete_project(project_id)
-            remaining = db.query(models.Chunk).filter_by(project_id=project_id).all()
-            if remaining:
-                texts     = [c.text     for c in remaining]
-                chunk_ids = [c.chunk_id for c in remaining]
-                BATCH = 512
-                all_positions = []
-                for i in range(0, len(texts), BATCH):
-                    embs = embedder.embed_texts(texts[i:i+BATCH])
-                    pos  = vector_store.add(project_id, embs, chunk_ids[i:i+BATCH])
-                    all_positions.extend(pos)
-                for chunk, new_idx in zip(remaining, all_positions):
-                    chunk.faiss_idx = new_idx
+        missing = [d for d in docs if d.file_path and not os.path.exists(d.file_path)]
+        if missing:
+            with project_lock(project_id):
+                for doc in missing:
+                    db.delete(doc)          # chunks + source guide cascade
+                    docs.remove(doc)
                 db.commit()
-                bm25_store.add(project_id, texts, chunk_ids)
+                # Indexes must no longer contain the deleted content
+                rebuild_project_indexes(db, project_id)
         # ────────────────────────────────────────────────────────────────
 
         return [
@@ -105,48 +85,21 @@ def delete_document(doc_id: str):
             raise HTTPException(status_code=404, detail="Document not found")
 
         project_id = doc.project_id
+        file_path  = doc.file_path
 
-        # Remove raw PDF from disk
-        if doc.file_path and os.path.exists(doc.file_path):
-            os.remove(doc.file_path)
-
-        # Delete doc + chunks from DB (chunks cascade)
-        db.delete(doc)
-        db.commit()
-
-        # ── Rebuild indexes from remaining chunks ─────────────────────
-        # Wipe existing indexes for the project
-        vector_store.delete_project(project_id)
-        bm25_store.delete_project(project_id)
-
-        # Load all chunks that still belong to this project
-        remaining = (
-            db.query(models.Chunk)
-            .filter_by(project_id=project_id)
-            .all()
-        )
-
-        if remaining:
-            texts     = [c.text      for c in remaining]
-            chunk_ids = [c.chunk_id  for c in remaining]
-
-            # Re-embed and rebuild FAISS
-            BATCH = 512
-            all_positions = []
-            for i in range(0, len(texts), BATCH):
-                batch_texts = texts[i : i + BATCH]
-                batch_ids   = chunk_ids[i : i + BATCH]
-                embeddings  = embedder.embed_texts(batch_texts)
-                positions   = vector_store.add(project_id, embeddings, batch_ids)
-                all_positions.extend(positions)
-
-            # Update faiss_idx in DB to new positions
-            for chunk, new_idx in zip(remaining, all_positions):
-                chunk.faiss_idx = new_idx
+        # Hold the project write lock so an upload finishing at the same moment
+        # cannot interleave with the index rebuild.
+        with project_lock(project_id):
+            db.delete(doc)                  # chunks + source guide cascade
             db.commit()
 
-            # Rebuild BM25
-            bm25_store.add(project_id, texts, chunk_ids)
+            # Drop the deleted document's vectors/keywords. Stored vectors are
+            # re-used, so this does NOT re-embed the remaining documents.
+            rebuild_project_indexes(db, project_id)
+
+        # Remove the raw PDF last, once the database and indexes are consistent
+        if file_path and os.path.exists(file_path):
+            os.remove(file_path)
 
         return {"status": "deleted", "doc_id": doc_id}
     finally:

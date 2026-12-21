@@ -1,6 +1,7 @@
 import json
 import logging
 
+import numpy as np
 from langchain_groq import ChatGroq
 
 from app.workers.celery_app import celery_app
@@ -10,6 +11,8 @@ from app.ingestion.embedder import embedder
 from app.storage.vector_store import vector_store
 from app.storage.bm25_store import bm25_store
 from app.storage.db import SessionLocal
+from app.storage.index_rebuild import rebuild_project_indexes
+from app.storage.locks import project_lock
 from app.storage import models
 from app.reasoning.gap_graph import gap_chain
 from app.reasoning.contradiction_graph import contradiction_chain
@@ -62,6 +65,13 @@ def ingest_pdf(self, doc_id: str, pdf_path: str, project_id: str):
         if not doc:
             return {"status": "failed", "error": "Document not found in DB"}
 
+        # Celery re-delivers a task if its worker died mid-run (acks_late). Never
+        # index the same document twice.
+        if doc.status == "indexed":
+            logger.info(f"[ingest_pdf] doc_id={doc_id} already indexed — skipping duplicate delivery")
+            return {"status": "indexed", "doc_id": doc_id, "pages": doc.page_count,
+                    "total_chunks": 0, "duplicate": True}
+
         doc.status = "processing"
         db.commit()
         _progress(self, 10, "parsing")
@@ -77,52 +87,68 @@ def ingest_pdf(self, doc_id: str, pdf_path: str, project_id: str):
         total_chunks = len(chunks)
         _progress(self, 50, "embedding")
 
-        # ── 4. Embed + store in FAISS (in batches, single disk write at end) ──
-        all_texts    = [c.text      for c in chunks]
-        all_ids      = [c.chunk_id  for c in chunks]
-        faiss_positions: list[int] = []
+        # ── 4. Embed everything (slow, CPU-bound) OUTSIDE the project lock ─
+        all_texts = [c.text      for c in chunks]
+        all_ids   = [c.chunk_id  for c in chunks]
+        parts = []
 
         for i in range(0, total_chunks, BATCH_SIZE):
-            batch_texts = all_texts[i : i + BATCH_SIZE]
-            batch_ids   = all_ids[i : i + BATCH_SIZE]
-
-            embeddings = embedder.embed_texts(batch_texts)
-            # add_batch() accumulates in memory — NO disk write per batch
-            positions  = vector_store.add_batch(project_id, embeddings, batch_ids)
-            faiss_positions.extend(positions)
-
+            parts.append(embedder.embed_texts(all_texts[i : i + BATCH_SIZE]))
             # progress moves from 50% to 80% while embedding
-            pct = 50 + int((i / total_chunks) * 30)
-            _progress(self, pct, "embedding")
+            _progress(self, 50 + int((i / total_chunks) * 30), "embedding")
 
-        # Single disk write for the entire FAISS index (was 1 write per batch)
-        vector_store.flush(project_id)
+        embeddings = (
+            np.vstack(parts) if parts
+            else np.zeros((0, embedder.DIMENSION), dtype=np.float32)
+        )
 
-        # ── 5. Store all chunks in BM25 index ────────────────────────────
-        bm25_store.add(project_id, all_texts, all_ids)
-        _progress(self, 85, "indexing keywords")
+        # ── 5. Write indexes + chunk rows + status as ONE atomic section ─
+        # The project lock stops another upload, or a delete rebuilding the index,
+        # from interleaving with these writes (see app/storage/locks.py).
+        _progress(self, 82, "storing")
+        with project_lock(project_id):
+            # The document may have been deleted while we were working
+            doc = db.query(models.Document).filter_by(doc_id=doc_id).first()
+            if not doc:
+                logger.info(f"[ingest_pdf] doc_id={doc_id} was deleted during processing — discarding")
+                return {"status": "cancelled", "doc_id": doc_id}
 
-        # ── 6. Save chunk text + metadata to SQLite ───────────────────────
-        for chunk, faiss_idx in zip(chunks, faiss_positions):
-            db.add(
-                models.Chunk(
-                    chunk_id    = chunk.chunk_id,
-                    doc_id      = chunk.doc_id,
-                    project_id  = project_id,
-                    page_number = chunk.page_number,
-                    level       = chunk.level,
-                    section     = chunk.section,
-                    text        = chunk.text,
-                    word_count  = chunk.word_count,
-                    faiss_idx   = faiss_idx,
+            try:
+                # Positions are assigned here, under the lock, so they can never collide
+                faiss_positions = (
+                    vector_store.add_batch(project_id, embeddings, all_ids)
+                    if total_chunks else []
                 )
-            )
-        db.commit()
-        _progress(self, 95, "saving")
+                vector_store.flush(project_id)                 # one disk write
+                bm25_store.add(project_id, all_texts, all_ids)
+                _progress(self, 90, "saving")
 
-        # ── 7. Mark as indexed ────────────────────────────────────────────
-        doc.status = "indexed"
-        db.commit()
+                for chunk, faiss_idx in zip(chunks, faiss_positions):
+                    db.add(
+                        models.Chunk(
+                            chunk_id    = chunk.chunk_id,
+                            doc_id      = chunk.doc_id,
+                            project_id  = project_id,
+                            page_number = chunk.page_number,
+                            level       = chunk.level,
+                            section     = chunk.section,
+                            text        = chunk.text,
+                            word_count  = chunk.word_count,
+                            faiss_idx   = faiss_idx,
+                        )
+                    )
+                doc.status = "indexed"
+                db.commit()
+            except Exception:
+                db.rollback()
+                # Indexes may now hold vectors that never got a database row —
+                # resync them from SQLite so nothing orphaned stays searchable.
+                try:
+                    rebuild_project_indexes(db, project_id)
+                except Exception as rebuild_exc:
+                    logger.error(f"[ingest_pdf] index resync after failure also failed: {rebuild_exc}")
+                raise
+
         _progress(self, 100, "indexed")
 
         logger.info(

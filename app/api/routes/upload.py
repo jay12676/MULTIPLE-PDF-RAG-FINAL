@@ -16,7 +16,7 @@ ALLOWED_TYPES = {"application/pdf"}
 
 
 @router.post("/upload")
-async def upload_pdfs(
+def upload_pdfs(
     files: List[UploadFile] = File(...),
     project_id: str = Form(...),
 ):
@@ -46,7 +46,7 @@ async def upload_pdfs(
             os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
             file_path = os.path.join(settings.UPLOAD_DIR, f"{doc_id}.pdf")
 
-            content = await file.read()
+            content = file.file.read()
             with open(file_path, "wb") as f:
                 f.write(content)
 

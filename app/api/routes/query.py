@@ -30,7 +30,7 @@ class QueryRequest(BaseModel):
 # ── Endpoint ────────────────────────────────────────────────────────────────
 
 @router.post("/query")
-async def query(req: QueryRequest):
+def query(req: QueryRequest):
     """
     Run the full RAG pipeline for a user question and stream the answer.
 
@@ -38,6 +38,10 @@ async def query(req: QueryRequest):
       data: {"type": "token",    "content": "word "}   ← one per word
       data: {"type": "metadata", "citations": [...], "confidence": 0.87, ...}
       data: [DONE]
+
+    NOTE: this is a plain `def` on purpose. The pipeline (retrieval, reranking, several
+    blocking LLM calls) takes seconds; as `async def` it would freeze the whole event
+    loop and stall every other request. FastAPI runs a plain `def` in a worker thread.
 
     Streamlit reads this with:
       response = requests.post(..., stream=True)
@@ -163,8 +167,10 @@ def _save_audit(req: QueryRequest, result: dict):
     """Write every question + answer to the audit_logs table."""
     db = SessionLocal()
     try:
+        # Real chunk ids (not citation numbers) so each answer can be traced
+        # back to the exact evidence that produced it.
         chunk_ids = ",".join(
-            str(c.get("number", "")) for c in result.get("citations", [])
+            str(c.get("chunk_id", "")) for c in result.get("citations", [])
         )
         db.add(
             models.AuditLog(

@@ -84,6 +84,7 @@ def formatter_node(state: QAState) -> QAState:
         )
         citations.append({
             "number":       i,
+            "chunk_id":     chunk.chunk_id,
             "doc_id":       chunk.doc_id,
             "title":        chunk.title,
             "filename":     chunk.filename,
