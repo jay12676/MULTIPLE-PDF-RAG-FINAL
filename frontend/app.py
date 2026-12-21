@@ -6,7 +6,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from api_client import api
-from formatting import format_answer, short_name, trim_partial
+from formatting import format_answer, scan_notice, scan_summary, short_name, trim_partial
 
 
 @st.cache_data(ttl=8, show_spinner=False)
@@ -29,6 +29,10 @@ def _get_contradictions(project_id: str):
     return api.get_contradictions(project_id)
 
 @st.cache_data(ttl=5, show_spinner=False)
+def _get_contra_status(project_id: str):
+    return api.get_contradiction_status(project_id)
+
+@st.cache_data(ttl=5, show_spinner=False)
 def _get_gaps(project_id: str):
     return api.get_gaps(project_id)
 
@@ -49,6 +53,7 @@ def _reset_project_state(project_id: str):
         st.session_state.pop(key, None)
     _get_docs.clear()
     _get_contradictions.clear()
+    _get_contra_status.clear()
     _get_gaps.clear()
 
 # ── Page config ─────────────────────────────────────────────────────────────
@@ -874,22 +879,54 @@ with tab_contra:
     else:
         # Results are written to the DB automatically after indexing — always read them fresh
         if st.button("🔄 Re-scan Contradictions", key="run_contra"):
-            with st.spinner("Re-scanning for contradictions… (may take 20-40s)"):
+            with st.spinner("Re-scanning for contradictions… (usually under a minute; up to 2 if the AI service is busy)"):
                 api.run_contradictions(st.session_state["project_id"])
             _get_contradictions.clear()
+            _get_contra_status.clear()
             st.rerun()
 
     contradictions = (
         _get_contradictions(st.session_state["project_id"])
         if len(_unique_names) >= 2 else []
     )
+    contra_status = (
+        _get_contra_status(st.session_state["project_id"])
+        if len(_unique_names) >= 2 else {}
+    )
+
+    # A scan that could not finish must never look like "nothing found"
+    _notice = scan_notice(contra_status)
+    if _notice:
+        st.markdown(
+            f'<div style="background:#1A1000;border:1px solid #7C4A00;border-left:4px solid #FBBF24;'
+            f'border-radius:8px;padding:12px 16px;margin:10px 0;">'
+            f'<div style="color:#FBBF24;font-weight:700;margin-bottom:3px;">⚠️ Scan incomplete</div>'
+            f'<div style="color:#A0AEC0;font-size:0.85rem;">{esc(_notice)}</div></div>',
+            unsafe_allow_html=True,
+        )
+    _summary = scan_summary(contra_status)
+    if _summary:
+        st.markdown(
+            f'<p style="color:#718096;font-size:0.75rem;margin:2px 0 8px 0;">{esc(_summary)}</p>',
+            unsafe_allow_html=True,
+        )
 
     if not contradictions:
-        if len(_unique_names) >= 2:
+        if len(_unique_names) >= 2 and _notice:
+            pass        # the warning above already says why the list is empty
+        elif len(_unique_names) >= 2 and contra_status.get("scanned"):
             st.markdown("""
             <div class="empty-state">
                 <div class="empty-icon">✅</div>
-                <p style="color:#A0AEC0;">No contradictions found yet.<br>
+                <p style="color:#A0AEC0;">No contradictions found.<br>
+                Every passage comparison in the last scan completed.</p>
+            </div>
+            """, unsafe_allow_html=True)
+        elif len(_unique_names) >= 2:
+            st.markdown("""
+            <div class="empty-state">
+                <div class="empty-icon">⏳</div>
+                <p style="color:#A0AEC0;">No scan has finished yet.<br>
                 Results appear automatically after indexing 2+ PDFs.</p>
             </div>
             """, unsafe_allow_html=True)

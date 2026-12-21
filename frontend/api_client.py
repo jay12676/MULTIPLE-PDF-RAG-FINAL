@@ -180,19 +180,40 @@ class APIClient:
 
     def run_contradictions(self, project_id: str) -> list:
         """Runs pipeline synchronously — returns results directly when done."""
-        resp = requests.post(
-            f"{self.base_url}/contradictions/run",
-            params={"project_id": project_id},
-            timeout=300,
-        )
+        try:
+            resp = requests.post(
+                f"{self.base_url}/contradictions/run",
+                params={"project_id": project_id},
+                timeout=300,
+            )
+        except requests.RequestException:
+            return []        # the tab then shows the stored results and the scan status
         return _safe_json(resp, []) if resp.ok else []
 
     def get_contradictions(self, project_id: str) -> list:
-        resp = requests.get(
-            f"{self.base_url}/contradictions",
-            params={"project_id": project_id},
-        )
+        try:
+            resp = requests.get(
+                f"{self.base_url}/contradictions",
+                params={"project_id": project_id},
+                timeout=20,
+            )
+        except requests.RequestException:
+            return []
         return _safe_json(resp, []) if resp.ok else []
+
+    def get_contradiction_status(self, project_id: str) -> dict:
+        """What the last scan managed to do (see scan_notice in formatting.py)."""
+        quiet = {"scanned": False, "complete": True, "checks_total": 0, "checks_failed": 0,
+                 "reason": "", "found": 0, "scanned_at": None}
+        try:
+            resp = requests.get(
+                f"{self.base_url}/contradictions/status",
+                params={"project_id": project_id},
+                timeout=20,
+            )
+        except requests.RequestException:
+            return quiet
+        return _safe_json(resp, quiet) if resp.ok else quiet
 
     def run_gaps(self, project_id: str) -> list:
         """Runs pipeline synchronously — returns results directly when done."""

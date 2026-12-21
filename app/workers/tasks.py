@@ -312,12 +312,21 @@ def run_contradictions_task(self, project_id: str):
     Only dispatched when 2+ docs are indexed.
     """
     try:
-        contradiction_chain.invoke({
+        result = contradiction_chain.invoke({
             "project_id":     project_id,
             "doc_chunks":     {},
             "contradictions": [],
+            "scan":           {},
         })
-        logger.info(f"[contradictions] auto-run done for project={project_id}")
+        scan = (result or {}).get("scan") or {}
+        if scan.get("checks_failed"):
+            logger.warning(
+                f"[contradictions] auto-run INCOMPLETE for project={project_id}: "
+                f"{scan['checks_failed']} of {scan['checks_total']} comparison(s) could not run "
+                f"({scan.get('reason') or 'unknown'}). Re-scan later from the Contradictions tab."
+            )
+        else:
+            logger.info(f"[contradictions] auto-run done for project={project_id}")
     except Exception as exc:
         logger.warning(f"[contradictions] auto-run failed for project={project_id}: {exc}")
         try:

@@ -229,3 +229,49 @@ def short_name(name: str, limit: int = 22) -> str:
         return name
     tail = 10
     return name[: limit - tail - 1] + "…" + name[-tail:]
+
+
+# ── Contradiction scan status ────────────────────────────────────────────────
+
+_SCAN_WHY = {
+    "rate_limit_daily": "the AI service's daily request limit was reached",
+    "rate_limit":       "the AI service was too busy",
+    "error":            "an error occurred",
+}
+_SCAN_HINT = {
+    "rate_limit_daily": "Limits refill gradually, so try again later today or tomorrow.",
+    "rate_limit":       "Wait a minute or two, then click Re-scan.",
+    "error":            "Click Re-scan to try again.",
+}
+
+
+def scan_notice(status: dict) -> str:
+    """
+    Plain-language warning for an INCOMPLETE contradiction scan ("" when it was fine).
+
+    "Nothing found" and "could not check" must never look the same, so the tab shows this
+    instead of an all-clear whenever some comparisons failed.
+    """
+    status = status or {}
+    failed = int(status.get("checks_failed") or 0)
+    if not status.get("scanned") or failed <= 0:
+        return ""
+    total = int(status.get("checks_total") or failed)
+    reason = status.get("reason") or ""
+    why = _SCAN_WHY.get(reason, "some checks could not run")
+    hint = _SCAN_HINT.get(reason, "Click Re-scan to try again.")
+    return (f"The last scan is incomplete: {failed} of {total} passage comparisons could not run "
+            f"because {why}, so the list may be missing contradictions. "
+            f"Results found earlier are kept. {hint}")
+
+
+def scan_summary(status: dict) -> str:
+    """One quiet line under the tab heading, e.g. "Last scan: 8 of 8 passage comparisons completed (2026-12-21 11:20 UTC)."."""
+    status = status or {}
+    if not status.get("scanned"):
+        return ""
+    total  = int(status.get("checks_total") or 0)
+    done   = max(total - int(status.get("checks_failed") or 0), 0)
+    when   = str(status.get("scanned_at") or "")[:16].replace("T", " ")
+    suffix = f" ({when} UTC)" if when else ""
+    return f"Last scan: {done} of {total} passage comparisons completed{suffix}."

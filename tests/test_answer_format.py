@@ -8,7 +8,7 @@ Needs nothing but Python, run from the project root:
 import re
 import unittest
 
-from frontend.formatting import format_answer, short_name, trim_partial
+from frontend.formatting import format_answer, scan_notice, scan_summary, short_name, trim_partial
 
 
 def _visible(html: str) -> str:
@@ -204,6 +204,43 @@ class ShortNameTests(unittest.TestCase):
     def test_empty_and_none(self):
         self.assertEqual(short_name(""), "")
         self.assertEqual(short_name(None), "")
+
+
+class ScanNoticeTests(unittest.TestCase):
+    """A scan that could not finish must never read like "nothing found"."""
+
+    def test_complete_scan_has_no_warning(self):
+        s = {"scanned": True, "checks_total": 8, "checks_failed": 0, "reason": ""}
+        self.assertEqual(scan_notice(s), "")
+
+    def test_never_scanned_or_empty_status_has_no_warning(self):
+        self.assertEqual(scan_notice({}), "")
+        self.assertEqual(scan_notice(None), "")
+        self.assertEqual(scan_notice({"scanned": False, "checks_failed": 3}), "")
+
+    def test_daily_limit_message(self):
+        n = scan_notice({"scanned": True, "checks_total": 8, "checks_failed": 8, "reason": "rate_limit_daily"})
+        self.assertIn("8 of 8", n)
+        self.assertIn("daily request limit", n)
+        self.assertIn("may be missing contradictions", n)
+        self.assertIn("kept", n)
+
+    def test_minute_limit_and_error_messages_differ(self):
+        busy = scan_notice({"scanned": True, "checks_total": 8, "checks_failed": 2, "reason": "rate_limit"})
+        err = scan_notice({"scanned": True, "checks_total": 8, "checks_failed": 2, "reason": "error"})
+        self.assertIn("too busy", busy)
+        self.assertIn("error", err)
+        self.assertNotEqual(busy, err)
+
+    def test_unknown_reason_still_warns(self):
+        self.assertIn("could not run", scan_notice({"scanned": True, "checks_total": 4, "checks_failed": 1, "reason": "weird"}))
+
+    def test_summary_line(self):
+        s = {"scanned": True, "checks_total": 8, "checks_failed": 3, "scanned_at": "2026-12-21T11:20:05.123"}
+        self.assertEqual(scan_summary(s), "Last scan: 5 of 8 passage comparisons completed (2026-12-21 11:20 UTC).")
+        self.assertEqual(scan_summary({"scanned": False}), "")
+        self.assertEqual(scan_summary({"scanned": True, "checks_total": 4, "checks_failed": 0}),
+                         "Last scan: 4 of 4 passage comparisons completed.")
 
 
 if __name__ == "__main__":

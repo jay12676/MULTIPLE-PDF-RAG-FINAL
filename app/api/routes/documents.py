@@ -90,6 +90,10 @@ def delete_document(doc_id: str):
         # Hold the project write lock so an upload finishing at the same moment
         # cannot interleave with the index rebuild.
         with project_lock(project_id):
+            # Contradictions that involve this document are meaningless without it
+            db.query(models.Contradiction).filter(
+                (models.Contradiction.doc_id_1 == doc_id) | (models.Contradiction.doc_id_2 == doc_id)
+            ).delete(synchronize_session=False)
             db.delete(doc)                  # chunks + source guide cascade
             db.commit()
 

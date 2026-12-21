@@ -70,6 +70,21 @@ class Chunk(Base):
 # Contradiction — found by the Contradiction Detection pipeline
 # ---------------------------------------------------------------------------
 
+class ContradictionScan(Base):
+    """What the LAST contradiction scan of a project managed to do (one row per project).
+
+    Lets the app tell "scanned, nothing found" apart from "could not scan (AI service busy)".
+    """
+    __tablename__ = "contradiction_scans"
+
+    project_id    = Column(String, primary_key=True)
+    scanned_at    = Column(DateTime, default=datetime.utcnow)
+    checks_total  = Column(Integer, default=0)       # comparisons the scan set out to make
+    checks_failed = Column(Integer, default=0)       # ...that could not be completed
+    reason        = Column(String, default="")       # rate_limit_daily | rate_limit | error | ""
+    found         = Column(Integer, default=0)       # contradictions stored for the project afterwards
+
+
 class Contradiction(Base):
     __tablename__ = "contradictions"
 

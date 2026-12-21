@@ -185,8 +185,18 @@ Pipeline (for every pair of documents):
      and give INCOMPATIBLE answers? History, background, criticised views
      and differences of method or scope do not count.
   4. Both quotes must appear word-for-word in the source passages.
-  5. A second, skeptical reviewer must agree before anything is saved.
+  5. A second, skeptical reviewer must agree before anything is saved. It reads the full
+     passages, not just the two sentences, and answers up to 3 times (two matching answers
+     win), because one answer from the model is not always the same twice.
   6. Saved with page numbers: [p. 4] ... [p. 11]
+
+Reliability: a busy AI service can never look like "no contradictions".
+  - A short (per-minute) rate limit is waited out, up to about 100 s per call.
+  - A per-day limit stops the scan at once.
+  - Every comparison that could not run is counted. The tab then shows "Scan incomplete:
+    N of M comparisons could not run" instead of an all-clear.
+  - An incomplete scan never deletes results saved earlier; it only adds what it newly found.
+  - The same finding worded differently by the model is stored once.
 
 Output in Streamlit:
 
@@ -671,9 +681,10 @@ After all PDFs indexed:
         │
         ├─ LangGraph: Contradiction Pipeline
         │    Match same-topic passages across each pair of docs
-        │    GROQ judge → verbatim-quote check → skeptical reviewer
+        │    GROQ judge → verbatim-quote check → skeptical reviewer (3 votes)
         │    Store results (with page numbers) → contradictions table
-        │    Available via GET /contradictions
+        │    Record how many comparisons ran → contradiction_scans table
+        │    Available via GET /contradictions and GET /contradictions/status
         │
         ├─ LangGraph: Knowledge Gap Pipeline
         │    Extract all topics covered (Level 1 + 2 chunks)
@@ -768,7 +779,8 @@ full upload from about 458 s to 147 s.
 - **Contradictions are strict.** Two passages are only compared when they are about the same
   question. The judge must be able to say each document holds that position itself (not as
   history or as a view it criticises), and the two must be impossible to both be true.
-  Quotes must appear word-for-word in the source, and a second reviewer has to agree.
+  Quotes must appear word-for-word in the source, and a second reviewer (who reads the full
+  passages and votes up to 3 times) has to agree.
   Control tests: a made-up pair with opposite findings was found, and a history-of-science
   passage that only looked like a conflict was rejected. A real pair of documents that agree
   returns zero contradictions, which is a correct result, not an error.
@@ -887,13 +899,14 @@ DocuMind/
 │
 ├── tests/
 │   ├── test_index_reliability.py     # 16 tests: index consistency + keyword tokenizer
-│   ├── test_answer_format.py         # 30 tests: how answers are rendered in the chat
+│   ├── test_answer_format.py         # 36 tests: how answers are rendered in the chat
 │   ├── test_doc_year.py              # 17 tests: how a document's year is detected
 │   ├── test_streaming.py             # 7 tests: the live /query stream (order, errors, saving)
 │   ├── test_stream_client.py         # 6 tests: the frontend's stream reader
 │   ├── test_doc_sampling.py          # 13 tests: which passages the timeline reads
 │   ├── test_session_memory.py        # 12 tests: chat history in Redis (concurrent turns, window, TTL)
-│   └── test_followup.py              # 23 tests: rewriting follow-up questions for search
+│   ├── test_followup.py              # 23 tests: rewriting follow-up questions for search
+│   └── test_contradiction_reliability.py  # 44 tests: rate limits, reviewer vote, safe saving, status
 │
 ├── data/
 │   ├── uploads/                      # raw PDFs
@@ -919,7 +932,8 @@ DocuMind/
 | POST | `/query` | Ask a question (streaming SSE) |
 | GET | `/documents` | List indexed PDFs in a project |
 | DELETE | `/documents/{doc_id}` | Remove a PDF (fast: no re-embedding) |
-| GET | `/contradictions` | Get detected contradictions |
+| GET | `/contradictions` | Get detected contradictions (results of deleted documents are never shown) |
+| GET | `/contradictions/status` | What the last scan managed to do: how many comparisons ran, how many failed, and why |
 | GET | `/gaps` | Get knowledge gaps |
 | GET | `/questions` | Get smart questions for doc set |
 | POST | `/timeline` | Build the evolution timeline for a topic |
@@ -1167,15 +1181,16 @@ The streaming endpoint has its own 7 tests (event order, mid-answer failures, wh
 saved). They use fake model output, so no GROQ call is made, but they import the backend, so
 run them in the container too. The chat-history tests (12) need Redis, so they run there as
 well; they fire 40 turns at one session at once and check none is lost. The follow-up tests
-(23) use a fake model, so they cost no GROQ requests:
+(23) and the contradiction reliability tests (44) use a fake model, so they cost no GROQ requests:
 
 ```bash
 docker compose exec -T backend python -W ignore - < tests/test_streaming.py
 docker compose exec -T backend python -W ignore - < tests/test_session_memory.py
 docker compose exec -T backend python -W ignore - < tests/test_followup.py
+docker compose exec -T backend python -W ignore - < tests/test_contradiction_reliability.py
 ```
 
-The answer renderer (30 tests), the stream reader (6), the year detector (17) and the
+The answer renderer (36 tests), the stream reader (6), the year detector (17) and the
 timeline sampler (13) need nothing but Python, so run them from the project folder:
 
 ```bash
