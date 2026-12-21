@@ -620,8 +620,9 @@ and text that is mostly citations (dense with years and publication markers). If
 LangGraph StateGraph
 ─────────────────────────────────────────────────────
 
-  START → decompose  (splits a complex question into 2-4 sub-questions;
-                      short questions skip the LLM entirely)
+  START → decompose  (a follow-up like "say that more simply?" is first rewritten into a
+                      standalone question using the chat history; then a complex question
+                      is split into 2-4 sub-questions; simple ones skip the LLM entirely)
         → retrieve   (parallel, one thread per sub-question)
         → aggregate  (numbers the evidence [1] [2] [3] ...)
         → reason     (GROQ LLM writes the answer, citing [n])
@@ -891,7 +892,8 @@ DocuMind/
 │   ├── test_streaming.py             # 7 tests: the live /query stream (order, errors, saving)
 │   ├── test_stream_client.py         # 6 tests: the frontend's stream reader
 │   ├── test_doc_sampling.py          # 13 tests: which passages the timeline reads
-│   └── test_session_memory.py        # 12 tests: chat history in Redis (concurrent turns, window, TTL)
+│   ├── test_session_memory.py        # 12 tests: chat history in Redis (concurrent turns, window, TTL)
+│   └── test_followup.py              # 23 tests: rewriting follow-up questions for search
 │
 ├── data/
 │   ├── uploads/                      # raw PDFs
@@ -1140,6 +1142,7 @@ The sidebar should show **● API Online** (green) — if it shows **● API Off
 | Port 8000 already in use | `uvicorn app.main:app --reload --port 8001` and update `BACKEND_URL` in `.env` |
 | SQLite database error | Run `mkdir -p data/db` to create the directory |
 | Answers, gaps or summaries fail with `404 model_not_found` | The `GROQ_MODEL` in `.env` was retired. Pick a current one (see the note under Step 3) and restart the backend and worker |
+| Everything that uses the model fails with `429 rate_limit_exceeded` ("requests per day") | The GROQ daily request cap is used up. The cap refills gradually (about one request per 14 minutes at 100 a day), so wait, or use a higher tier or another model in `GROQ_MODEL` |
 | A large PDF takes minutes to index | A 487-page book takes about 2.5 minutes. Check progress with `docker compose logs worker`. Do not click Upload again: that queues a duplicate |
 | Red icon on a file in the uploader | The page was open from before a restart. Hard-refresh (Ctrl+Shift+R) and add the file again |
 
@@ -1163,11 +1166,13 @@ Expected ending: `Ran 16 tests` and `OK`.
 The streaming endpoint has its own 7 tests (event order, mid-answer failures, what gets
 saved). They use fake model output, so no GROQ call is made, but they import the backend, so
 run them in the container too. The chat-history tests (12) need Redis, so they run there as
-well; they fire 40 turns at one session at once and check none is lost:
+well; they fire 40 turns at one session at once and check none is lost. The follow-up tests
+(23) use a fake model, so they cost no GROQ requests:
 
 ```bash
 docker compose exec -T backend python -W ignore - < tests/test_streaming.py
 docker compose exec -T backend python -W ignore - < tests/test_session_memory.py
+docker compose exec -T backend python -W ignore - < tests/test_followup.py
 ```
 
 The answer renderer (30 tests), the stream reader (6), the year detector (17) and the
@@ -1205,9 +1210,15 @@ python -m unittest tests.test_answer_format tests.test_stream_client tests.test_
 - **Slide decks give less to work with.** Pages with a few words make weak passages for the
   contradiction detector and for citations.
 - **SQLite is single-writer.** Use PostgreSQL (`DATABASE_URL`) for production.
-- **Follow-ups are searched as written.** Retrieval uses only the new question, so a vague
-  follow-up ("say that more simply?") finds no relevant passages even though the model sees the
-  chat history. Ask follow-ups with the topic in them ("explain colliders more simply").
+- **Follow-ups are rewritten before searching, but only when they look like follow-ups.** A
+  question with a back-reference ("it", "that", "the second one", "more simply", "why?") is
+  rewritten using the last two turns, at the cost of one short model call (about 0.6 s). A
+  follow-up that has none of those cues is searched as written. If the rewrite fails or is cut
+  off, the original question is used. On the book, "say that more simply?" went from 0 of 3
+  relevant passages to 3 of 3.
+- **Each question costs several GROQ requests** (answer, exact quotes, follow-up suggestions,
+  and a rewrite for follow-ups). On a free tier with a daily request cap (100 per day for
+  `openai/gpt-oss-120b` when this was written) that is roughly 20-30 questions a day.
 - **Upload progress is checked every 2 s, not pushed.** It runs in a Streamlit fragment, so the
   rest of the page stays responsive, but a finished job can show up to 2 s late.
 

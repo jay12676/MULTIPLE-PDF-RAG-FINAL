@@ -59,6 +59,7 @@ def query(req: QueryRequest):
         "project_id":           req.project_id,
         "session_id":           req.session_id,
         "conversation_history": history,
+        "standalone_query":     req.question,
         "sub_questions":        [],
         "retrieved_chunks":     [],
         "aggregated_evidence":  "",

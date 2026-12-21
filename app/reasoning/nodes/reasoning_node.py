@@ -25,6 +25,13 @@ def build_messages(state: QAState) -> list:
     # Last 3 turns of conversation (6 messages: 3 user + 3 assistant)
     history = state.get("conversation_history", [])[-6:]
 
+    # If a follow-up was rewritten for searching, tell the model how it was understood
+    # (the evidence below was retrieved for that version).
+    understood = state.get("standalone_query") or state["user_query"]
+    question = f"Question: {state['user_query']}\n"
+    if understood.strip() != state["user_query"].strip():
+        question += f"(Understood as: {understood})\n"
+
     messages = [{"role": "system", "content": _SYSTEM}]
     messages += history
     messages.append({
@@ -33,7 +40,7 @@ def build_messages(state: QAState) -> list:
             f"Evidence from documents:\n\n"
             f"{state['aggregated_evidence']}\n\n"
             f"---\n\n"
-            f"Question: {state['user_query']}\n\n"
+            f"{question}\n"
             f"Answer using ONLY the evidence above. Cite sources with [number]."
         ),
     })

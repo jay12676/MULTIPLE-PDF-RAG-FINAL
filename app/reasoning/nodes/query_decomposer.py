@@ -5,6 +5,7 @@ import re
 from langchain_groq import ChatGroq
 
 from app.config import settings
+from app.reasoning.nodes.query_contextualizer import contextualize_query
 from app.reasoning.state import QAState
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,11 @@ def _needs_decomposition(query: str) -> bool:
 
 def query_decomposer(state: QAState) -> QAState:
     """
-    Node 1 — Breaks the user's question into sub-questions.
+    Node 1 — Makes the question searchable on its own, then breaks it into sub-questions.
+
+    A follow-up that leans on the chat ("say that more simply?") is first rewritten
+    into a standalone question, because retrieval only sees the words it is given.
+    Self-contained questions skip that step.
 
     Fast path: simple / short queries skip the LLM call entirely and
     go straight to retrieval as a single sub-question.
@@ -61,12 +66,13 @@ def query_decomposer(state: QAState) -> QAState:
     LLM path: only fires for complex multi-topic questions (e.g.
     "Compare the revenue and risk strategy across all reports").
     """
-    query = state["user_query"]
+    query = contextualize_query(state["user_query"], state.get("conversation_history", []))
 
     if not _needs_decomposition(query):
         logger.info(f"Simple query — skipping decomposition: {query!r}")
         return {
             **state,
+            "standalone_query": query,
             "sub_questions": [query],
             "iterations": state.get("iterations", 0),
         }
@@ -84,6 +90,7 @@ def query_decomposer(state: QAState) -> QAState:
 
     return {
         **state,
+        "standalone_query": query,
         "sub_questions": sub_questions,
         "iterations": state.get("iterations", 0),
     }
