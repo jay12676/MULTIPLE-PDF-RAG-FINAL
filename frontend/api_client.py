@@ -6,9 +6,25 @@ import requests
 BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
 
 
+def _safe_json(resp, default=None):
+    """Parse a JSON body; never raise (error pages / empty bodies are common)."""
+    try:
+        return resp.json()
+    except Exception:
+        return default if default is not None else {}
+
+
+def _error_detail(resp) -> str:
+    body = _safe_json(resp, {})
+    if isinstance(body, dict) and body.get("detail"):
+        return str(body["detail"])
+    return f"HTTP {resp.status_code}"
+
+
 class APIClient:
     def __init__(self, base_url: str = BACKEND_URL):
         self.base_url = base_url
+        self.last_timeline_error = ""
 
     # ── Upload ──────────────────────────────────────────────────────────
 
@@ -17,44 +33,72 @@ class APIClient:
             ("files", (f.name, f.getvalue(), "application/pdf"))
             for f in files
         ]
-        resp = requests.post(
-            f"{self.base_url}/upload",
-            files=file_tuples,
-            data={"project_id": project_id},
-        )
-        return resp.json()
+        try:
+            resp = requests.post(
+                f"{self.base_url}/upload",
+                files=file_tuples,
+                data={"project_id": project_id},
+                timeout=120,
+            )
+        except requests.RequestException as e:
+            return {"accepted": [], "rejected": [], "error": str(e)}
+        if not resp.ok:
+            return {"accepted": [], "rejected": [], "error": _error_detail(resp)}
+        return _safe_json(resp, {"accepted": [], "rejected": []})
 
     def get_job_status(self, job_id: str) -> dict:
-        resp = requests.get(f"{self.base_url}/jobs/{job_id}")
-        return resp.json()
+        try:
+            resp = requests.get(f"{self.base_url}/jobs/{job_id}", timeout=10)
+        except requests.RequestException:
+            # transient network problem — keep polling instead of crashing
+            return {"status": "processing", "progress": 0, "stage": "reconnecting"}
+        if not resp.ok:
+            return {"status": "processing", "progress": 0, "stage": "reconnecting"}
+        return _safe_json(resp, {"status": "processing", "progress": 0})
 
     # ── Documents ───────────────────────────────────────────────────────
 
     def get_documents(self, project_id: str) -> list:
-        resp = requests.get(
-            f"{self.base_url}/documents",
-            params={"project_id": project_id},
-        )
-        return resp.json() if resp.ok else []
+        try:
+            resp = requests.get(
+                f"{self.base_url}/documents",
+                params={"project_id": project_id},
+                timeout=30,
+            )
+        except requests.RequestException:
+            return []
+        return _safe_json(resp, []) if resp.ok else []
 
     def delete_document(self, doc_id: str) -> dict:
-        resp = requests.delete(f"{self.base_url}/documents/{doc_id}")
-        return resp.json()
+        try:
+            resp = requests.delete(f"{self.base_url}/documents/{doc_id}", timeout=300)
+        except requests.RequestException as e:
+            return {"status": "error", "error": str(e)}
+        if not resp.ok:
+            return {"status": "error", "error": _error_detail(resp)}
+        return _safe_json(resp, {"status": "deleted"})
 
     def get_source_guide(self, doc_id: str) -> dict:
-        resp = requests.get(
-            f"{self.base_url}/documents/guide",
-            params={"doc_id": doc_id},
-        )
-        return resp.json() if resp.ok else {}
+        try:
+            resp = requests.get(
+                f"{self.base_url}/documents/guide",
+                params={"doc_id": doc_id},
+                timeout=15,
+            )
+        except requests.RequestException:
+            return {}
+        return _safe_json(resp, {}) if resp.ok else {}
 
     def generate_brief(self, project_id: str) -> dict:
-        resp = requests.post(
-            f"{self.base_url}/brief",
-            params={"project_id": project_id},
-            timeout=60,
-        )
-        return resp.json() if resp.ok else {"brief": ""}
+        try:
+            resp = requests.post(
+                f"{self.base_url}/brief",
+                params={"project_id": project_id},
+                timeout=60,
+            )
+        except requests.RequestException:
+            return {"brief": "Could not reach the backend."}
+        return _safe_json(resp, {"brief": ""}) if resp.ok else {"brief": ""}
 
     # ── Query ───────────────────────────────────────────────────────────
 
@@ -137,14 +181,14 @@ class APIClient:
             params={"project_id": project_id},
             timeout=300,
         )
-        return resp.json() if resp.ok else []
+        return _safe_json(resp, []) if resp.ok else []
 
     def get_contradictions(self, project_id: str) -> list:
         resp = requests.get(
             f"{self.base_url}/contradictions",
             params={"project_id": project_id},
         )
-        return resp.json() if resp.ok else []
+        return _safe_json(resp, []) if resp.ok else []
 
     def run_gaps(self, project_id: str) -> list:
         """Runs pipeline synchronously — returns results directly when done."""
@@ -153,14 +197,14 @@ class APIClient:
             params={"project_id": project_id},
             timeout=300,
         )
-        return resp.json() if resp.ok else []
+        return _safe_json(resp, []) if resp.ok else []
 
     def get_gaps(self, project_id: str) -> list:
         resp = requests.get(
             f"{self.base_url}/gaps",
             params={"project_id": project_id},
         )
-        return resp.json() if resp.ok else []
+        return _safe_json(resp, []) if resp.ok else []
 
     def run_questions(self, project_id: str, topic: str = "") -> list:
         """Runs pipeline synchronously — returns results directly when done."""
@@ -169,14 +213,14 @@ class APIClient:
             params={"project_id": project_id, "topic": topic},
             timeout=300,
         )
-        return resp.json() if resp.ok else []
+        return _safe_json(resp, []) if resp.ok else []
 
     def get_questions(self, project_id: str) -> list:
         resp = requests.get(
             f"{self.base_url}/questions",
             params={"project_id": project_id},
         )
-        return resp.json() if resp.ok else []
+        return _safe_json(resp, []) if resp.ok else []
 
     def run_insights(self, project_id: str, topic: str = "") -> list:
         """Runs pipeline synchronously — returns results directly when done."""
@@ -185,22 +229,26 @@ class APIClient:
             params={"project_id": project_id, "topic": topic},
             timeout=300,
         )
-        return resp.json() if resp.ok else []
+        return _safe_json(resp, []) if resp.ok else []
 
     def get_insights(self, project_id: str) -> list:
         resp = requests.get(
             f"{self.base_url}/insights",
             params={"project_id": project_id},
         )
-        return resp.json() if resp.ok else []
+        return _safe_json(resp, []) if resp.ok else []
 
     def get_timeline(self, project_id: str) -> list:
         resp = requests.post(
             f"{self.base_url}/timeline",
             params={"project_id": project_id},
-            timeout=60,
+            timeout=120,
         )
-        return resp.json().get("timeline", []) if resp.ok else []
+        if not resp.ok:
+            return []
+        body = _safe_json(resp, {})
+        self.last_timeline_error = body.get("error", "")
+        return body.get("timeline", [])
 
     # ── Health ──────────────────────────────────────────────────────────
 

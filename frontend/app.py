@@ -1,3 +1,5 @@
+import html as _html
+import re as _re
 import time
 import uuid
 
@@ -18,6 +20,36 @@ def _is_online() -> bool:
 @st.cache_data(ttl=60, show_spinner=False)
 def _get_guide(doc_id: str) -> dict:
     return api.get_source_guide(doc_id)
+
+# Contradictions / gaps are also produced automatically in the background after
+# upload, so read them from the backend (short cache) instead of freezing the
+# first — usually empty — result in session_state.
+@st.cache_data(ttl=5, show_spinner=False)
+def _get_contradictions(project_id: str):
+    return api.get_contradictions(project_id)
+
+@st.cache_data(ttl=5, show_spinner=False)
+def _get_gaps(project_id: str):
+    return api.get_gaps(project_id)
+
+
+def esc(value) -> str:
+    """HTML-escape any text before it is placed inside unsafe_allow_html markup."""
+    return _html.escape(str(value if value is not None else ""), quote=True)
+
+
+def _reset_project_state(project_id: str):
+    """Switch project: drop everything that belongs to the previous one."""
+    st.session_state["project_id"] = project_id
+    st.session_state["session_id"] = str(uuid.uuid4())
+    for key in ("messages", "upload_jobs", "failed_uploads"):
+        st.session_state[key] = []
+    for key in ("questions_cache", "questions_topic", "insights_cache",
+                "insights_topic", "timeline_events", "collection_brief"):
+        st.session_state.pop(key, None)
+    _get_docs.clear()
+    _get_contradictions.clear()
+    _get_gaps.clear()
 
 # ── Page config ─────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -254,6 +286,7 @@ def _init_state():
         "session_id":    str(uuid.uuid4()),
         "messages":      [],       # {"role": "user|assistant", "content": "...", "meta": {...}}
         "upload_jobs":   [],       # [{"filename": ..., "job_id": ..., "doc_id": ...}]
+        "failed_uploads": [],      # [{"filename": ..., "error": ...}]
         "pending_input": "",       # pre-filled from follow-up button click
     }
     for k, v in defaults.items():
@@ -295,20 +328,16 @@ with st.sidebar:
             label_visibility="collapsed",
             placeholder="project-name",
         )
-        if project_input != st.session_state["project_id"]:
-            st.session_state["project_id"]  = project_input
-            st.session_state["messages"]    = []
-            st.session_state["session_id"]  = str(uuid.uuid4())
+        if project_input.strip() and project_input != st.session_state["project_id"]:
+            _reset_project_state(project_input.strip())
             st.rerun()
     with col_new:
         if st.button("＋", help="New project"):
-            st.session_state["project_id"]  = f"project-{str(uuid.uuid4())[:6]}"
-            st.session_state["messages"]    = []
-            st.session_state["session_id"]  = str(uuid.uuid4())
+            _reset_project_state(f"project-{str(uuid.uuid4())[:6]}")
             st.rerun()
 
     st.markdown(
-        f'<div class="project-pill">📂 {st.session_state["project_id"]}</div>',
+        f'<div class="project-pill">📂 {esc(st.session_state["project_id"])}</div>',
         unsafe_allow_html=True,
     )
 
@@ -328,6 +357,8 @@ with st.sidebar:
         with st.spinner("Sending to backend…"):
             result = api.upload_pdfs(uploaded, st.session_state["project_id"])
 
+        if result.get("error"):
+            st.error(f"Upload failed: {result['error']}")
         for item in result.get("accepted", []):
             st.session_state["upload_jobs"].append(item)
 
@@ -346,17 +377,18 @@ with st.sidebar:
 
             if stage == "completed":
                 st.markdown(
-                    f'<span class="dot-indexed">✓</span> {job["filename"]}',
+                    f'<span class="dot-indexed">✓</span> {esc(job["filename"])}',
                     unsafe_allow_html=True,
                 )
+                _get_docs.clear()
             elif stage == "failed":
-                st.markdown(
-                    f'<span class="dot-failed">✗</span> {job["filename"]}',
-                    unsafe_allow_html=True,
-                )
+                st.session_state["failed_uploads"].append({
+                    "filename": job["filename"],
+                    "error":    status.get("error", "processing failed"),
+                })
             else:
                 st.markdown(
-                    f'<span class="dot-processing">⟳</span> {job["filename"]}',
+                    f'<span class="dot-processing">⟳</span> {esc(job["filename"])}',
                     unsafe_allow_html=True,
                 )
                 st.progress(pct / 100, text=f"{pct}% — {status.get('stage','…')}")
@@ -366,6 +398,13 @@ with st.sidebar:
 
         if still_running:
             time.sleep(1.5)
+            st.rerun()
+
+    if st.session_state["failed_uploads"]:
+        for f in st.session_state["failed_uploads"]:
+            st.error(f"✗ {f['filename']}: {f['error']}")
+        if st.button("Dismiss errors", key="dismiss_failed"):
+            st.session_state["failed_uploads"] = []
             st.rerun()
 
     st.markdown('<hr class="custom-divider">', unsafe_allow_html=True)
@@ -390,43 +429,47 @@ with st.sidebar:
             }
             css, icon = status_map.get(doc["status"], ("dot-queued", "◌"))
             pages = f'{doc["page_count"]}pg' if doc["page_count"] else ""
-            label = (
-                f'{icon} {doc["filename"][:26]} '
-                f'<span style="color:#2D3748;font-size:0.72rem;">{pages}</span>'
-            )
-
             if doc["status"] == "indexed":
                 with st.expander(f'{icon} {doc["filename"][:26]}  {pages}'):
                     guide = _get_guide(doc["doc_id"])
                     if guide.get("summary"):
                         st.markdown(
                             f'<div style="color:#A0AEC0;font-size:0.82rem;margin-bottom:6px;">'
-                            f'{guide["summary"]}</div>',
+                            f'{esc(guide["summary"])}</div>',
                             unsafe_allow_html=True,
                         )
                     if guide.get("key_topics"):
                         tags = " ".join(
                             f'<span style="background:#1A2535;color:#00D4FF;'
-                            f'border-radius:4px;padding:2px 7px;font-size:0.72rem;">{t}</span>'
+                            f'border-radius:4px;padding:2px 7px;font-size:0.72rem;">{esc(t)}</span>'
                             for t in guide["key_topics"]
                         )
                         st.markdown(tags, unsafe_allow_html=True)
                     if st.button("🗑 Delete", key=f"del_{doc['doc_id']}"):
-                        api.delete_document(doc["doc_id"])
-                        st.rerun()
+                        with st.spinner("Deleting and rebuilding index…"):
+                            res = api.delete_document(doc["doc_id"])
+                        if res.get("status") == "error":
+                            st.error(f"Delete failed: {res.get('error')}")
+                        else:
+                            _get_docs.clear()
+                            st.rerun()
             else:
                 col_info, col_del = st.columns([5, 1])
                 with col_info:
                     st.markdown(
                         f'<span class="{css}">{icon}</span> '
-                        f'<span style="font-size:0.82rem;color:#A0AEC0">{doc["filename"][:28]}</span>'
+                        f'<span style="font-size:0.82rem;color:#A0AEC0">{esc(doc["filename"][:28])}</span>'
                         f'<span style="color:#2D3748;font-size:0.72rem;"> {pages}</span>',
                         unsafe_allow_html=True,
                     )
                 with col_del:
                     if st.button("🗑", key=f"del_{doc['doc_id']}", help="Delete"):
-                        api.delete_document(doc["doc_id"])
-                        st.rerun()
+                        res = api.delete_document(doc["doc_id"])
+                        if res.get("status") == "error":
+                            st.error(f"Delete failed: {res.get('error')}")
+                        else:
+                            _get_docs.clear()
+                            st.rerun()
 
     # ── Collection Brief ─────────────────────────────────────────────────────
     indexed_count = len([d for d in docs if d["status"] == "indexed"]) if docs else 0
@@ -442,7 +485,7 @@ with st.sidebar:
                 f'border-radius:8px;padding:12px 16px;margin-top:8px;">'
                 f'<div style="color:#4ADE80;font-weight:700;font-size:0.78rem;margin-bottom:6px;">📋 COLLECTION BRIEF</div>'
                 f'<div style="color:#A0AEC0;font-size:0.83rem;line-height:1.6;">'
-                f'{st.session_state["collection_brief"]}</div></div>',
+                f'{esc(st.session_state["collection_brief"])}</div></div>',
                 unsafe_allow_html=True,
             )
 
@@ -471,11 +514,20 @@ tab_chat, tab_docs, tab_contra, tab_gaps, tab_questions, tab_insights, tab_timel
 # TAB 1 — CHAT  (ChatGPT-style)
 # ════════════════════════════════════════════════════════════════════════════
 
-import re as _re
-
-def _clean_answer(text: str) -> str:
-    """Remove inline [1],[2]…[12] markers — citations shown separately below."""
-    return _re.sub(r'\[\d+\]', '', text).strip()
+def _format_answer(text: str) -> str:
+    """
+    Escape the answer, keep the [n] citation markers (as small superscripts so the
+    reader can match each claim to its source card), and render light markdown
+    (**bold**, line breaks).
+    """
+    out = esc(text).strip()
+    out = _re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", out)
+    out = _re.sub(
+        r"\[(\d{1,2})\]",
+        r'<sup style="color:#00D4FF;font-weight:700;">[\1]</sup>',
+        out,
+    )
+    return out.replace("\n", "<br>")
 
 with tab_chat:
 
@@ -504,13 +556,13 @@ with tab_chat:
                 # ── User bubble (right-aligned purple) ───────────────────────
                 if msg["role"] == "user":
                     st.markdown(
-                        f'<div class="user-bubble">{msg["content"]}</div>',
+                        f'<div class="user-bubble">{esc(msg["content"])}</div>',
                         unsafe_allow_html=True,
                     )
 
                 # ── Assistant reply ───────────────────────────────────────────
                 else:
-                    clean_text = _clean_answer(msg["content"])
+                    clean_text = _format_answer(msg["content"])
                     st.markdown(
                         f'<div class="assistant-bubble">{clean_text}</div>',
                         unsafe_allow_html=True,
@@ -554,7 +606,7 @@ with tab_chat:
                                     f'background:#0D1A25;color:#A0AEC0;font-style:italic;'
                                     f'font-size:0.82rem;padding:8px 12px;margin-top:8px;'
                                     f'border-radius:0 6px 6px 0;line-height:1.6;">'
-                                    f'"{display_quote}"</div>'
+                                    f'"{esc(display_quote)}"</div>'
                                 ) if display_quote else ""
                                 st.markdown(f"""
                                 <div style="background:#141824;border:1px solid #1E2535;
@@ -562,12 +614,12 @@ with tab_chat:
                                     padding:10px 14px;margin:5px 0;">
                                     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
                                         <span style="background:#00D4FF18;color:#00D4FF;font-weight:700;
-                                            font-size:0.78rem;border-radius:4px;padding:2px 8px;">[{c['number']}]</span>
+                                            font-size:0.78rem;border-radius:4px;padding:2px 8px;">[{esc(c['number'])}]</span>
                                         <span style="color:#E2E8F0;font-weight:600;font-size:0.88rem;">
-                                            📄 {c['filename']}</span>
+                                            📄 {esc(c['filename'])}</span>
                                         <span style="background:#1A2535;color:#6C63FF;font-weight:700;
                                             font-size:0.82rem;border-radius:4px;padding:2px 8px;margin-left:auto;">
-                                            Page {c['page_number']}</span>
+                                            Page {esc(c['page_number'])}</span>
                                     </div>
                                     {quote_block}
                                 </div>
@@ -708,7 +760,7 @@ with tab_docs:
             with col_icon:
                 st.markdown(icon)
             with col_name:
-                st.markdown(f"**{doc['filename']}**")
+                st.text(doc["filename"])
             with col_pages:
                 st.markdown(f"`{doc['page_count']} pages`")
             with col_status:
@@ -718,8 +770,12 @@ with tab_docs:
                 st.markdown(f"_{upload_date}_")
             with col_del:
                 if st.button("🗑", key=f"tab_del_{doc['doc_id']}"):
-                    api.delete_document(doc["doc_id"])
-                    st.rerun()
+                    res = api.delete_document(doc["doc_id"])
+                    if res.get("status") == "error":
+                        st.error(f"Delete failed: {res.get('error')}")
+                    else:
+                        _get_docs.clear()
+                        st.rerun()
 
             st.markdown('<hr class="custom-divider">', unsafe_allow_html=True)
 
@@ -749,22 +805,23 @@ with tab_contra:
             f'<div style="color:#FBBF24;font-weight:700;margin-bottom:4px;">⚠️ Need at least 2 different PDFs</div>'
             f'<div style="color:#A0AEC0;font-size:0.85rem;">'
             f'You currently have <b style="color:#FBBF24">{len(_unique_names)}</b> unique document(s): '
-            f'{", ".join(_unique_names) or "none"}.<br>'
+            f'{esc(", ".join(_unique_names)) or "none"}.<br>'
             f'Upload and index <b>at least 2 different PDFs</b> to compare them for contradictions.'
             f'</div></div>',
             unsafe_allow_html=True,
         )
     else:
-        # Auto-load from DB (populated automatically after indexing)
-        if "contra_cache" not in st.session_state:
-            st.session_state["contra_cache"] = api.get_contradictions(st.session_state["project_id"])
+        # Results are written to the DB automatically after indexing — always read them fresh
         if st.button("🔄 Re-scan Contradictions", key="run_contra"):
             with st.spinner("Re-scanning for contradictions… (may take 20-40s)"):
-                results = api.run_contradictions(st.session_state["project_id"])
-            st.session_state["contra_cache"] = results
+                api.run_contradictions(st.session_state["project_id"])
+            _get_contradictions.clear()
             st.rerun()
 
-    contradictions = st.session_state.get("contra_cache") or []
+    contradictions = (
+        _get_contradictions(st.session_state["project_id"])
+        if len(_unique_names) >= 2 else []
+    )
 
     if not contradictions:
         if len(_unique_names) >= 2:
@@ -788,8 +845,8 @@ with tab_contra:
                 with col_a:
                     st.markdown(
                         f'<div class="citation-card">'
-                        f'<div class="citation-title">📄 {contra["doc_a"]}</div>'
-                        f'<div class="citation-text">"{contra["text_a"]}"</div>'
+                        f'<div class="citation-title">📄 {esc(contra["doc_a"])}</div>'
+                        f'<div class="citation-text">"{esc(contra["text_a"])}"</div>'
                         f'</div>',
                         unsafe_allow_html=True,
                     )
@@ -801,14 +858,14 @@ with tab_contra:
                 with col_b:
                     st.markdown(
                         f'<div class="citation-card" style="border-left-color:#FC8181;">'
-                        f'<div class="citation-title" style="color:#FC8181;">📄 {contra["doc_b"]}</div>'
-                        f'<div class="citation-text">"{contra["text_b"]}"</div>'
+                        f'<div class="citation-title" style="color:#FC8181;">📄 {esc(contra["doc_b"])}</div>'
+                        f'<div class="citation-text">"{esc(contra["text_b"])}"</div>'
                         f'</div>',
                         unsafe_allow_html=True,
                     )
                 st.markdown(
                     f'<p style="color:#718096;font-size:0.83rem;margin-top:8px;">'
-                    f'💬 {contra["explanation"]}</p>',
+                    f'💬 {esc(contra["explanation"])}</p>',
                     unsafe_allow_html=True,
                 )
 
@@ -838,16 +895,14 @@ with tab_gaps:
             unsafe_allow_html=True,
         )
     else:
-        # Auto-load from DB (populated automatically after indexing)
-        if "gaps_cache" not in st.session_state:
-            st.session_state["gaps_cache"] = api.get_gaps(st.session_state["project_id"])
+        # Results are written to the DB automatically after indexing — always read them fresh
         if st.button("🔄 Re-analyse Gaps", use_container_width=False, key="run_gaps"):
             with st.spinner("Re-analysing document coverage… (15-30s)"):
-                gaps = api.run_gaps(st.session_state["project_id"])
-            st.session_state["gaps_cache"] = gaps
+                api.run_gaps(st.session_state["project_id"])
+            _get_gaps.clear()
             st.rerun()
 
-    gaps = st.session_state.get("gaps_cache") or []
+    gaps = _get_gaps(st.session_state["project_id"]) if _gaps_indexed else []
 
     if not gaps and _gaps_indexed:
         st.markdown("""
@@ -861,8 +916,8 @@ with tab_gaps:
         for i, gap in enumerate(gaps, 1):
             st.markdown(
                 f'<div class="citation-card" style="border-left-color:#FBBF24;">'
-                f'<div class="citation-title" style="color:#FBBF24;">🔍 {i}. {gap["topic"]}</div>'
-                f'<div class="citation-text" style="color:#A0AEC0;margin-top:6px;">{gap["description"]}</div>'
+                f'<div class="citation-title" style="color:#FBBF24;">🔍 {i}. {esc(gap["topic"])}</div>'
+                f'<div class="citation-text" style="color:#A0AEC0;margin-top:6px;">{esc(gap["description"])}</div>'
                 f'</div>',
                 unsafe_allow_html=True,
             )
@@ -920,7 +975,7 @@ with tab_questions:
         if topic_label:
             st.markdown(
                 f'<div style="color:#6C63FF;font-size:0.82rem;font-weight:600;margin:4px 0 14px;">'
-                f'📌 Questions about: {topic_label}</div>',
+                f'📌 Questions about: {esc(topic_label)}</div>',
                 unsafe_allow_html=True,
             )
 
@@ -932,7 +987,7 @@ with tab_questions:
                     f'border-left:4px solid #6C63FF;border-radius:8px;'
                     f'padding:12px 16px;margin:5px 0;display:flex;gap:12px;align-items:flex-start;">'
                     f'<span style="color:#6C63FF;font-weight:800;font-size:1rem;min-width:22px;">{idx}.</span>'
-                    f'<span style="color:#CBD5E0;font-size:0.9rem;line-height:1.55;">{q["question"]}</span>'
+                    f'<span style="color:#CBD5E0;font-size:0.9rem;line-height:1.55;">{esc(q["question"])}</span>'
                     f'</div>',
                     unsafe_allow_html=True,
                 )
@@ -1018,16 +1073,16 @@ with tab_insights:
 
         for insight in insights:
             icon, color = type_meta.get(insight["insight_type"], ("💡", "#00D4FF"))
-            supporting = ", ".join(insight.get("supporting_docs", []))
+            supporting = esc(", ".join(insight.get("supporting_docs", [])))
             st.markdown(
                 f'<div class="citation-card" style="border-left-color:{color};margin-bottom:10px;">'
                 f'<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">'
                 f'  <span style="font-size:1.1rem;">{icon}</span>'
-                f'  <span style="color:{color};font-weight:700;font-size:0.9rem;">{insight["title"]}</span>'
+                f'  <span style="color:{color};font-weight:700;font-size:0.9rem;">{esc(insight["title"])}</span>'
                 f'  <span style="background:{color}20;color:{color};border-radius:10px;'
-                f'    padding:1px 8px;font-size:0.7rem;">{insight["insight_type"].upper()}</span>'
+                f'    padding:1px 8px;font-size:0.7rem;">{esc(insight["insight_type"].upper())}</span>'
                 f'</div>'
-                f'<div style="color:#A0AEC0;font-size:0.85rem;line-height:1.5;">{insight["description"]}</div>'
+                f'<div style="color:#A0AEC0;font-size:0.85rem;line-height:1.5;">{esc(insight["description"])}</div>'
                 f'{"<div style=color:#4A5568;font-size:0.75rem;margin-top:6px;>📄 " + supporting + "</div>" if supporting else ""}'
                 f'</div>',
                 unsafe_allow_html=True,
@@ -1050,6 +1105,8 @@ with tab_timeline:
         with st.spinner("Building timeline… (may take 20-40s for many documents)"):
             timeline_events = api.get_timeline(st.session_state["project_id"])
             st.session_state["timeline_events"] = timeline_events
+        if not timeline_events:
+            st.warning(api.last_timeline_error or "No timeline events were produced.")
 
     # Display cached timeline if available
     timeline_events = st.session_state.get("timeline_events", [])
@@ -1076,7 +1133,7 @@ with tab_timeline:
                     f'<div style="background:linear-gradient(90deg,#6C63FF20,transparent);'
                     f'border-left:4px solid #6C63FF;padding:8px 16px;margin:20px 0 10px;'
                     f'border-radius:0 8px 8px 0;">'
-                    f'<span style="color:#818CF8;font-weight:800;font-size:1.1rem;">{year}</span>'
+                    f'<span style="color:#818CF8;font-weight:800;font-size:1.1rem;">{esc(year)}</span>'
                     f'</div>',
                     unsafe_allow_html=True,
                 )
@@ -1088,9 +1145,9 @@ with tab_timeline:
                 f'  <div class="citation-card" style="border-left:none;flex:1;margin:0;'
                 f'       border-left-color:transparent;">'
                 f'    <div style="color:#4A5568;font-size:0.73rem;margin-bottom:3px;">'
-                f'      📄 {event["filename"]}'
+                f'      📄 {esc(event["filename"])}'
                 f'    </div>'
-                f'    <div style="color:#CBD5E0;font-size:0.88rem;">{event["claim"]}</div>'
+                f'    <div style="color:#CBD5E0;font-size:0.88rem;">{esc(event["claim"])}</div>'
                 f'  </div>'
                 f'</div>',
                 unsafe_allow_html=True,
