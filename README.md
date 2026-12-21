@@ -275,13 +275,14 @@ Output in Streamlit (shown when chat is empty):
 If PDFs span multiple years, builds a visual timeline of how something changed.
 
 ```
-Triggered: user asks "how did X evolve?" OR clicks Timeline tab
+Triggered: user clicks "Build Timeline" in the Timeline tab
 
 Pipeline:
-  Detect dates across all documents (published year, report year)
-  For the queried topic: retrieve relevant chunks per document
-  Sort by date → send to GROQ: "Summarize how this topic
-                                changed across these dates"
+  For each document, work out its publication year from the document itself
+    (copyright / publication notices, a dated line on the first pages, the file name)
+  Ask GROQ only for the 2-3 key claims of each document (the year is given, not guessed)
+  Sort by year, de-duplicate, and show where each year came from
+  A document with no date evidence is shown as "Undated", never given its upload year
 
 Output in Streamlit:
 
@@ -684,10 +685,10 @@ After all PDFs indexed:
         │    Shown on project dashboard load
         │
         └─ Timeline Pipeline (on-demand)
-             User types topic + clicks "Build Timeline"
-             Find all dated chunks about that topic across docs
-             Sort by date → GROQ narrates the evolution
-             Available via GET /timeline?topic=...
+             User clicks "Build Timeline"
+             Year per document detected from its own text (doc_year.py)
+             GROQ extracts the key claims; events sorted by year
+             Available via POST /timeline?project_id=...
 ```
 
 ---
@@ -771,6 +772,13 @@ full upload from about 458 s to 147 s.
   "FDA," and "(DAG)" were different tokens from "FDA" and "DAG". An index built with the old
   tokenizer is detected by a version stamp and re-tokenised from the stored chunk text at
   startup (no re-embedding, well under a second).
+- **Timeline years come from the document, not the model.** `app/reasoning/doc_year.py` reads
+  the copyright and publication notices (`© Judea Pearl 2000, 2009`, `Second edition 2009`),
+  dated first-page lines and the file name, and ignores years that are not the publication year:
+  reprints ("8th printing 2008"), third-party credits ("Copyright 1995, with permission from
+  ...") and awards ("Lakatos Award for 2001"). The PDF's own creation date is only a flagged last
+  resort, since it is often the scan date (this book's says 2013). Nothing is guessed from the
+  upload date: no evidence means "Undated". The model only writes the claims.
 - **The UI escapes everything.** Text from PDFs and from the model is HTML-escaped before it
   is placed in the page. `[1]`, `[2]` markers stay in the answer as small superscripts that
   match the numbered source cards.
@@ -855,6 +863,7 @@ DocuMind/
 │   │   ├── questions_graph.py        # smart questions
 │   │   ├── insights_graph.py         # proactive insights
 │   │   ├── timeline_graph.py         # evolution timeline
+│   │   ├── doc_year.py               # finds a document's publication year from its own text
 │   │   └── state.py                  # shared typed state
 │   │
 │   ├── memory/
@@ -866,7 +875,8 @@ DocuMind/
 │
 ├── tests/
 │   ├── test_index_reliability.py     # 16 tests: index consistency + keyword tokenizer
-│   └── test_answer_format.py         # 19 tests: how answers are rendered in the chat
+│   ├── test_answer_format.py         # 19 tests: how answers are rendered in the chat
+│   └── test_doc_year.py              # 17 tests: how a document's year is detected
 │
 ├── data/
 │   ├── uploads/                      # raw PDFs
@@ -1140,6 +1150,7 @@ project folder:
 
 ```bash
 python -m unittest tests.test_answer_format -v
+python -m unittest tests.test_doc_year -v        # the timeline's year detector, 17 tests
 ```
 
 ---
@@ -1155,7 +1166,12 @@ python -m unittest tests.test_answer_format -v
 - **Streaming is simulated.** The whole answer is generated first, then replayed word by word.
 - **The confidence number measures evidence match, not correctness.**
 - **Contradictions compare every pair of documents.** Fine for a handful, quadratic for many.
-- **Timeline years** come from the file name or upload date when the text has none.
+- **Timeline years are a best guess from the first pages.** They come from copyright and
+  publication notices, dated first-page lines, and the file name, and each timeline card says which.
+  A document with none of those shows as "Undated". A 2009 book that only prints an old
+  copyright year would be dated to that year.
+- **One year per document.** A long book gets a single date, so a timeline of one document is a
+  point, not a history. The Timeline is most useful across several documents from different years.
 - **Slide decks give less to work with.** Pages with a few words make weak passages for the
   contradiction detector and for citations.
 - **SQLite is single-writer.** Use PostgreSQL (`DATABASE_URL`) for production.

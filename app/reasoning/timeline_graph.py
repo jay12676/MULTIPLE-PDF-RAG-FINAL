@@ -7,7 +7,12 @@ the uploaded documents.  Run on-demand when the user opens the Timeline tab.
 Flow:
   extract_dates_and_claims → order_timeline → format_timeline → END
 
-Output: list of timeline events, each with a date, document, and key claim.
+The YEAR of each document is worked out deterministically from the document itself
+(copyright / publication notices, dated first-page lines, the file name) by
+app/reasoning/doc_year.py. The LLM is only asked for the key claims. A document with
+no date evidence is shown as "Undated" — never given its upload year.
+
+Output: list of timeline events, each with a year (and where it came from), document, and claim.
 Results are returned (not persisted) since they are expensive to regenerate
 and displayed immediately.
 """
@@ -21,6 +26,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from langgraph.graph import StateGraph, END
 
 from app.config import settings
+from app.reasoning.doc_year import detect_year
 from app.storage.db import SessionLocal
 from app.storage import models
 
@@ -38,12 +44,43 @@ _llm = ChatGroq(
 
 class TimelineState(TypedDict):
     project_id:      str
-    doc_texts:       List[dict]   # [{"filename": str, "upload_date": str, "text": str}]
+    doc_texts:       List[dict]   # [{"filename", "year", "year_source", "year_evidence", "year_confidence", "text"}]
     raw_events:      List[dict]   # extracted but unsorted
     timeline:        List[dict]   # final sorted timeline
 
 
 # ── Nodes ────────────────────────────────────────────────────────────────────
+
+YEAR_SCAN_PAGES = 10          # the title / copyright pages are all at the front
+
+
+def _pdf_creation_date(file_path: Optional[str]) -> Optional[str]:
+    """The PDF's own creation date (often the scan date, so only a last-resort hint)."""
+    if not file_path:
+        return None
+    try:
+        import fitz
+        with fitz.open(file_path) as pdf:
+            return (pdf.metadata or {}).get("creationDate")
+    except Exception:
+        return None
+
+
+def _guess_year(db, doc):
+    """Collect the document's first pages from its stored chunks and detect the year."""
+    rows = (
+        db.query(models.Chunk.page_number, models.Chunk.text)
+        .filter(models.Chunk.doc_id == doc.doc_id,
+                models.Chunk.level == 3,
+                models.Chunk.page_number <= YEAR_SCAN_PAGES)
+        .order_by(models.Chunk.page_number)
+        .all()
+    )
+    pages: dict = {}
+    for page_number, text in rows:
+        pages[page_number] = (pages.get(page_number, "") + "\n" + (text or "")).strip()
+    return detect_year(doc.filename, pages, _pdf_creation_date(doc.file_path))
+
 
 def extract_dates_and_claims(state: TimelineState) -> TimelineState:
     """
@@ -73,10 +110,14 @@ def extract_dates_and_claims(state: TimelineState) -> TimelineState:
                 .all()
             )
             chunks.extend(c.text[:400] for c in l3s)
+            guess = _guess_year(db, doc)
             doc_texts.append({
-                "filename":    doc.filename,
-                "upload_date": doc.upload_date.strftime("%Y-%m-%d"),
-                "text":        "\n".join(chunks),
+                "filename":        doc.filename,
+                "year":            guess.label,                 # "2009" or "Undated"
+                "year_source":     guess.source,
+                "year_evidence":   guess.evidence,
+                "year_confidence": guess.confidence,
+                "text":            "\n".join(chunks),
             })
         return {**state, "doc_texts": doc_texts}
     finally:
@@ -91,19 +132,15 @@ def order_timeline(state: TimelineState) -> TimelineState:
         prompt = f"""Extract timeline information from this document.
 
 Filename: {doc['filename']}
-Upload date: {doc['upload_date']}
+Publication year: {doc['year']}  (already determined from the document; do not change or guess it)
 
 Content:
 {doc['text']}
 
-Extract:
-1. The publication year or date range mentioned in the document (e.g. "2021", "2019-2022").
-   If not found, use the upload date year.
-2. 2-3 key findings, claims, or methodological advances from this document.
+Extract 2-3 key findings, claims, or methodological advances from this document.
 
 Return a JSON object:
 {{
-  "year": "<4-digit year or year range like 2019-2021>",
   "filename": "{doc['filename']}",
   "events": [
     {{"claim": "<one concise key finding or claim>", "importance": "high|medium|low"}}
@@ -123,14 +160,19 @@ Respond with only the JSON object, no markdown."""
                 if raw.startswith("json"):
                     raw = raw[4:]
             event = json.loads(raw)
-            raw_events.append(event)
+            events = event.get("events", []) if isinstance(event, dict) else []
         except Exception as e:
             logger.warning(f"Timeline extraction failed for {doc['filename']}: {e}")
-            raw_events.append({
-                "year":     doc["upload_date"][:4],
-                "filename": doc["filename"],
-                "events":   [],
-            })
+            events = []
+        # The year always comes from the document itself, never from the model
+        raw_events.append({
+            "year":            doc["year"],
+            "year_source":     doc["year_source"],
+            "year_evidence":   doc["year_evidence"],
+            "year_confidence": doc["year_confidence"],
+            "filename":        doc["filename"],
+            "events":          events,
+        })
 
     return {**state, "raw_events": raw_events}
 
@@ -138,8 +180,8 @@ Respond with only the JSON object, no markdown."""
 def format_timeline(state: TimelineState) -> TimelineState:
     """Sort events chronologically, deduplicate, and flatten into a list of timeline items."""
     def _sort_key(e):
-        year_str = str(e.get("year", "9999"))
-        m = re.match(r"(\d{4})", year_str)
+        # undated documents go last
+        m = re.match(r"(\d{4})", str(e.get("year", "")))
         return int(m.group(1)) if m else 9999
 
     sorted_events = sorted(state["raw_events"], key=_sort_key)
@@ -148,7 +190,7 @@ def format_timeline(state: TimelineState) -> TimelineState:
     seen_claims: set = set()          # deduplicate identical claims
 
     for doc_event in sorted_events:
-        year     = doc_event.get("year", "Unknown")
+        year     = doc_event.get("year", "Undated")
         filename = doc_event.get("filename", "")
         for ev in doc_event.get("events", []):
             claim = ev.get("claim", "").strip()
@@ -160,10 +202,13 @@ def format_timeline(state: TimelineState) -> TimelineState:
                 continue
             seen_claims.add(claim_key)
             timeline.append({
-                "year":       year,
-                "filename":   filename,
-                "claim":      claim,
-                "importance": ev.get("importance", "medium"),
+                "year":            year,
+                "year_source":     doc_event.get("year_source", ""),
+                "year_evidence":   doc_event.get("year_evidence", ""),
+                "year_confidence": doc_event.get("year_confidence", "none"),
+                "filename":        filename,
+                "claim":           claim,
+                "importance":      ev.get("importance", "medium"),
             })
 
     return {**state, "timeline": timeline}
