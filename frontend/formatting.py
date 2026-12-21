@@ -220,3 +220,12 @@ def trim_partial(text: str) -> str:
             text = text[:i]
     text = re.sub(r"\[[\d,\s]*$", "", text)
     return text.rstrip("\\")
+
+
+def short_name(name: str, limit: int = 22) -> str:
+    """Fit a file name on one sidebar line: keep the start and the end, cut the middle."""
+    name = str(name or "")
+    if len(name) <= limit:
+        return name
+    tail = 10
+    return name[: limit - tail - 1] + "…" + name[-tail:]

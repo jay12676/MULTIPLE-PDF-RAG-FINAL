@@ -6,7 +6,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from api_client import api
-from formatting import format_answer, trim_partial
+from formatting import format_answer, short_name, trim_partial
 
 
 @st.cache_data(ttl=8, show_spinner=False)
@@ -214,7 +214,7 @@ div[data-testid="stHorizontalBlock"] .stButton > button:hover {
 .empty-state {
     text-align: center;
     padding: 40px 20px;
-    color: #2D3748;
+    color: #A0AEC0;          /* 8:1 on the dark page (was 1.6:1, nearly invisible) */
 }
 .empty-icon { font-size: 3rem; }
 
@@ -443,7 +443,7 @@ with st.sidebar:
 
     if not docs:
         st.markdown(
-            '<p style="color:#2D3748;font-size:0.8rem;">No documents yet. Upload PDFs above.</p>',
+            '<p style="color:#A0AEC0;font-size:0.8rem;">No documents yet. Upload PDFs above.</p>',
             unsafe_allow_html=True,
         )
     else:
@@ -457,7 +457,13 @@ with st.sidebar:
             css, icon = status_map.get(doc["status"], ("dot-queued", "◌"))
             pages = f'{doc["page_count"]}pg' if doc["page_count"] else ""
             if doc["status"] == "indexed":
-                with st.expander(f'{icon} {doc["filename"][:26]}  {pages}'):
+                with st.expander(f'{icon} {short_name(doc["filename"])}  {pages}'):
+                    # the full name (the label above is shortened to fit)
+                    st.markdown(
+                        f'<div style="color:#A0AEC0;font-size:0.78rem;word-break:break-all;'
+                        f'margin-bottom:6px;">{esc(doc["filename"])}</div>',
+                        unsafe_allow_html=True,
+                    )
                     guide = _get_guide(doc["doc_id"])
                     if guide.get("summary"):
                         st.markdown(
@@ -485,8 +491,8 @@ with st.sidebar:
                 with col_info:
                     st.markdown(
                         f'<span class="{css}">{icon}</span> '
-                        f'<span style="font-size:0.82rem;color:#A0AEC0">{esc(doc["filename"][:28])}</span>'
-                        f'<span style="color:#2D3748;font-size:0.72rem;"> {pages}</span>',
+                        f'<span style="font-size:0.82rem;color:#A0AEC0">{esc(short_name(doc["filename"], 24))}</span>'
+                        f'<span style="color:#718096;font-size:0.72rem;"> {pages}</span>',
                         unsafe_allow_html=True,
                     )
                 with col_del:
@@ -554,8 +560,8 @@ with tab_chat:
         st.markdown("""
         <div class="empty-state">
             <div class="empty-icon">🧠</div>
-            <h3 style="color:#3D4A62;margin:12px 0 6px">DocuMind is ready</h3>
-            <p style="color:#2D3748;font-size:0.85rem">
+            <h3 style="color:#E2E8F0;margin:12px 0 6px">DocuMind is ready</h3>
+            <p style="color:#A0AEC0;font-size:0.85rem">
                 Upload PDFs in the sidebar, then ask anything.<br>
                 Answers include exact page citations.
             </p>
@@ -641,7 +647,7 @@ with tab_chat:
                     # ── Follow-up suggestion buttons ──────────────────────────
                     if follow_ups:
                         st.markdown(
-                            '<div style="color:#2D3748;font-size:0.73rem;margin:8px 0 4px 0;">'
+                            '<div style="color:#718096;font-size:0.73rem;margin:8px 0 4px 0;">'
                             '💡 Follow-up suggestions</div>',
                             unsafe_allow_html=True,
                         )
@@ -785,7 +791,7 @@ with tab_docs:
         st.markdown("""
         <div class="empty-state">
             <div class="empty-icon">📂</div>
-            <p style="color:#2D3748;">No documents indexed yet.<br>Upload PDFs from the sidebar.</p>
+            <p style="color:#A0AEC0;">No documents indexed yet.<br>Upload PDFs from the sidebar.</p>
         </div>
         """, unsafe_allow_html=True)
     else:
@@ -883,7 +889,7 @@ with tab_contra:
             st.markdown("""
             <div class="empty-state">
                 <div class="empty-icon">✅</div>
-                <p style="color:#2D3748;">No contradictions found yet.<br>
+                <p style="color:#A0AEC0;">No contradictions found yet.<br>
                 Results appear automatically after indexing 2+ PDFs.</p>
             </div>
             """, unsafe_allow_html=True)
@@ -963,7 +969,7 @@ with tab_gaps:
         st.markdown("""
         <div class="empty-state">
             <div class="empty-icon">🔍</div>
-            <p style="color:#2D3748;">No gaps found yet.<br>
+            <p style="color:#A0AEC0;">No gaps found yet.<br>
             Results appear automatically after indexing.</p>
         </div>
         """, unsafe_allow_html=True)
@@ -1021,7 +1027,7 @@ with tab_questions:
         st.markdown("""
         <div class="empty-state">
             <div class="empty-icon">💡</div>
-            <p style="color:#2D3748;">No questions generated yet.<br>
+            <p style="color:#A0AEC0;">No questions generated yet.<br>
             Type a topic above and click Generate.</p>
         </div>
         """, unsafe_allow_html=True)
@@ -1115,7 +1121,7 @@ with tab_insights:
         st.markdown("""
         <div class="empty-state">
             <div class="empty-icon">🔮</div>
-            <p style="color:#2D3748;">No insights mined yet.<br>
+            <p style="color:#A0AEC0;">No insights mined yet.<br>
             Click "Mine Insights" after indexing documents.</p>
         </div>
         """, unsafe_allow_html=True)
@@ -1170,7 +1176,7 @@ with tab_timeline:
         st.markdown("""
         <div class="empty-state">
             <div class="empty-icon">📅</div>
-            <p style="color:#2D3748;">No timeline built yet.<br>
+            <p style="color:#A0AEC0;">No timeline built yet.<br>
             Click "Build Timeline" after indexing documents.</p>
         </div>
         """, unsafe_allow_html=True)

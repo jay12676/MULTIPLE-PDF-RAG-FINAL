@@ -8,7 +8,7 @@ Needs nothing but Python, run from the project root:
 import re
 import unittest
 
-from frontend.formatting import format_answer, trim_partial
+from frontend.formatting import format_answer, short_name, trim_partial
 
 
 def _visible(html: str) -> str:
@@ -178,6 +178,32 @@ class PartialStreamTests(unittest.TestCase):
             vis = _visible(format_answer(trim_partial(answer[:i])))
             self.assertNotIn("\\(", vis, answer[:i])
             self.assertNotIn("\\[", vis, answer[:i])
+
+
+class ShortNameTests(unittest.TestCase):
+    """File names must fit one sidebar line without breaking mid-word."""
+
+    def test_short_names_are_unchanged(self):
+        self.assertEqual(short_name("report.pdf"), "report.pdf")
+        self.assertEqual(short_name("a" * 22), "a" * 22)
+
+    def test_long_name_keeps_start_and_extension(self):
+        out = short_name("LPCMCI_Causal_Discovery_in_Time_Series_with_Latent.pdf")
+        self.assertEqual(out, "LPCMCI_Caus…Latent.pdf")
+        self.assertLessEqual(len(out), 22)
+        self.assertTrue(out.endswith(".pdf"))
+
+    def test_never_longer_than_the_limit(self):
+        for limit in (15, 22, 24, 40):
+            for n in (5, 22, 23, 60, 200):
+                name = "x" * n + ".pdf"
+                out = short_name(name, limit)
+                # fits when it already did, otherwise is cut to exactly the limit
+                self.assertEqual(len(out), min(len(name), limit), (limit, n))
+
+    def test_empty_and_none(self):
+        self.assertEqual(short_name(""), "")
+        self.assertEqual(short_name(None), "")
 
 
 if __name__ == "__main__":
