@@ -878,7 +878,7 @@ DocuMind/
 │   │   └── state.py                  # shared typed state
 │   │
 │   ├── memory/
-│   │   └── session_manager.py        # Redis conversation history
+│   │   └── session_manager.py        # Redis conversation history (an atomic list, no lost turns)
 │   │
 │   └── workers/
 │       ├── celery_app.py
@@ -886,11 +886,12 @@ DocuMind/
 │
 ├── tests/
 │   ├── test_index_reliability.py     # 16 tests: index consistency + keyword tokenizer
-│   ├── test_answer_format.py         # 26 tests: how answers are rendered in the chat
+│   ├── test_answer_format.py         # 30 tests: how answers are rendered in the chat
 │   ├── test_doc_year.py              # 17 tests: how a document's year is detected
 │   ├── test_streaming.py             # 7 tests: the live /query stream (order, errors, saving)
 │   ├── test_stream_client.py         # 6 tests: the frontend's stream reader
-│   └── test_doc_sampling.py          # 13 tests: which passages the timeline reads
+│   ├── test_doc_sampling.py          # 13 tests: which passages the timeline reads
+│   └── test_session_memory.py        # 12 tests: chat history in Redis (concurrent turns, window, TTL)
 │
 ├── data/
 │   ├── uploads/                      # raw PDFs
@@ -1161,13 +1162,15 @@ Expected ending: `Ran 16 tests` and `OK`.
 
 The streaming endpoint has its own 7 tests (event order, mid-answer failures, what gets
 saved). They use fake model output, so no GROQ call is made, but they import the backend, so
-run them in the container too:
+run them in the container too. The chat-history tests (12) need Redis, so they run there as
+well; they fire 40 turns at one session at once and check none is lost:
 
 ```bash
 docker compose exec -T backend python -W ignore - < tests/test_streaming.py
+docker compose exec -T backend python -W ignore - < tests/test_session_memory.py
 ```
 
-The answer renderer (26 tests), the stream reader (6), the year detector (17) and the
+The answer renderer (30 tests), the stream reader (6), the year detector (17) and the
 timeline sampler (13) need nothing but Python, so run them from the project folder:
 
 ```bash
@@ -1202,8 +1205,9 @@ python -m unittest tests.test_answer_format tests.test_stream_client tests.test_
 - **Slide decks give less to work with.** Pages with a few words make weak passages for the
   contradiction detector and for citations.
 - **SQLite is single-writer.** Use PostgreSQL (`DATABASE_URL`) for production.
-- **Chat history in Redis** can lose an update if two requests hit the same session at the
-  same instant.
+- **Follow-ups are searched as written.** Retrieval uses only the new question, so a vague
+  follow-up ("say that more simply?") finds no relevant passages even though the model sees the
+  chat history. Ask follow-ups with the topic in them ("explain colliders more simply").
 - **Upload progress is checked every 2 s, not pushed.** It runs in a Streamlit fragment, so the
   rest of the page stays responsive, but a finished job can show up to 2 s late.
 
