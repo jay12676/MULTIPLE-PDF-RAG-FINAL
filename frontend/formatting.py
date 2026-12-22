@@ -306,6 +306,21 @@ def scope_labels(docs) -> dict:
     return labels
 
 
+def confidence_note(detail) -> str:
+    """Plain line saying what the confidence is based on, e.g. '5 of 6 statements backed …'."""
+    if not detail or not detail.get("claims"):
+        return ""
+    parts = [f'{detail.get("backed", 0)} of {detail["claims"]} statements backed by your PDFs']
+    chosen = detail.get("docs_chosen")
+    if chosen:
+        used = detail.get("docs_used", 0)
+        if used == chosen:
+            parts.append("used both chosen PDFs" if chosen == 2 else f"used all {chosen} chosen PDFs")
+        else:
+            parts.append(f"used {used} of {chosen} chosen PDFs")
+    return " · ".join(parts)
+
+
 def unique_document_count(docs) -> int:
     """Distinct files: identical copies (same fingerprint) count once."""
     return len({d.get("content_hash") or d.get("filename") for d in docs})

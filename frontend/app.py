@@ -6,7 +6,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from api_client import api
-from formatting import (duplicate_notice, format_answer, scan_notice,
+from formatting import (confidence_note, duplicate_notice, format_answer, scan_notice,
                         scan_summary, scope_caption, scope_labels, short_name, trim_partial,
                         unique_document_count)
 
@@ -667,6 +667,9 @@ with tab_chat:
                             )
                         with col_bar:
                             st.progress(confidence)
+                        _note = confidence_note(meta.get("confidence_detail"))
+                        if _note:
+                            st.caption(f"{_note}. Confidence = how well your PDFs back this answer.")
 
                     # ── Citations — CLICK TO EXPAND (like a box) ──────────────
                     if citations:

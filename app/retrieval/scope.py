@@ -19,6 +19,8 @@ class Scope:
     doc_ids:   List[str] = field(default_factory=list)
     names:     List[str] = field(default_factory=list)
     chunk_ids: Set[str]  = field(default_factory=set)
+    # the chosen documents with identical copies grouped together (same file = one group)
+    groups:    List[List[str]] = field(default_factory=list)
 
 
 def resolve_scope(project_id: str, doc_ids: Optional[List[str]]) -> Optional[Scope]:
@@ -47,6 +49,10 @@ def resolve_scope(project_id: str, doc_ids: Optional[List[str]]) -> Optional[Sco
         chunk_ids = set()
         if ids:
             chunk_ids = {cid for (cid,) in db.query(models.Chunk.chunk_id).filter(models.Chunk.doc_id.in_(ids))}
-        return Scope(doc_ids=ids, names=[d.filename for d in docs], chunk_ids=chunk_ids)
+        groups: dict = {}
+        for d in docs:
+            groups.setdefault(d.content_hash or d.doc_id, []).append(d.doc_id)
+        return Scope(doc_ids=ids, names=[d.filename for d in docs], chunk_ids=chunk_ids,
+                     groups=list(groups.values()))
     finally:
         db.close()

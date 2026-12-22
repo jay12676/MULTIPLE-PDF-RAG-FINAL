@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from app.config import settings
 from app.memory.session_manager import session_manager
 from app.reasoning.nodes.formatter_node import formatter_node
-from app.reasoning.nodes.reasoning_node import compute_confidence, stream_answer
+from app.reasoning.nodes.reasoning_node import stream_answer
 from app.reasoning.qa_graph import prepare_chain, qa_chain
 from app.storage.db import SessionLocal
 from app.storage import models
@@ -64,6 +64,7 @@ def query(req: QueryRequest):
         "conversation_history": history,
         "doc_ids":              [d for d in (req.doc_ids or []) if d],
         "scope_names":          [],
+        "scope_groups":         [],
         "standalone_query":     req.question,
         "sub_questions":        [],
         "retrieved_chunks":     [],
@@ -72,6 +73,7 @@ def query(req: QueryRequest):
         "final_answer":         "",
         "citations":            [],
         "confidence":           0.0,
+        "confidence_detail":    {},
         "follow_up_questions":  [],
     }
 
@@ -99,6 +101,7 @@ def query(req: QueryRequest):
         "answer":              result["final_answer"],
         "citations":           result["citations"],
         "confidence":          result["confidence"],
+        "confidence_detail":   result.get("confidence_detail", {}),
         "follow_up_questions": result["follow_up_questions"],
     }
 
@@ -139,12 +142,12 @@ def _stream_live(req: QueryRequest, state: dict):
         # Citations, exact quotes and follow-ups need the finished answer.
         yield _sse({"type": "status", "stage": "sources"})
         state = formatter_node({**state, "final_answer": answer})
-        state["confidence"] = compute_confidence(state["retrieved_chunks"])
 
         yield _sse({
             "type":                "metadata",
             "citations":           state.get("citations", []),
-            "confidence":          state["confidence"],
+            "confidence":          state.get("confidence", 0.0),
+            "confidence_detail":   state.get("confidence_detail", {}),
             "follow_up_questions": state.get("follow_up_questions", []),
         })
         yield "data: [DONE]\n\n"

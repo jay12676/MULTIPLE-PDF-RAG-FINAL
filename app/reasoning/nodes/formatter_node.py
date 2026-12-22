@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from langchain_groq import ChatGroq
 
 from app.config import settings
+from app.reasoning.answer_check import assess_answer
 from app.reasoning.state import QAState
 
 logger = logging.getLogger(__name__)
@@ -94,10 +95,22 @@ def formatter_node(state: QAState) -> QAState:
             "exact_quote":  exact_quote,
         })
 
+    # Confidence = is the answer backed by the PDFs (not just "did the words match")
+    from app.reasoning.nodes.reasoning_node import compute_confidence
+    try:
+        confidence, detail = assess_answer(
+            answer, chunks, compute_confidence(chunks), state.get("scope_groups") or None
+        )
+    except Exception as e:
+        logger.warning(f"Answer check failed, using the search match only: {e}")
+        confidence, detail = compute_confidence(chunks), {}
+
     return {
         **state,
         "citations":           citations,
         "follow_up_questions": follow_ups,
+        "confidence":          confidence,
+        "confidence_detail":   detail,
     }
 
 

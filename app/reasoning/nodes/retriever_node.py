@@ -105,4 +105,5 @@ def retriever_node(state: QAState) -> QAState:
         **state,
         "retrieved_chunks": final_chunks,
         "scope_names": scope.names if scope is not None else [],
+        "scope_groups": scope.groups if scope is not None else [],
     }

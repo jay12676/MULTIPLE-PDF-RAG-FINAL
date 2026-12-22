@@ -52,5 +52,18 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(api.upload_pdfs([f], "p")["duplicates"], [])
 
 
+
+
+class ConfidenceNoteTests(unittest.TestCase):
+    def test_note(self):
+        from formatting import confidence_note
+        self.assertEqual(confidence_note({}), "")
+        self.assertEqual(confidence_note({"claims": 6, "backed": 5}), "5 of 6 statements backed by your PDFs")
+        self.assertEqual(confidence_note({"claims": 2, "backed": 2, "docs_chosen": 2, "docs_used": 2}),
+                         "2 of 2 statements backed by your PDFs · used both chosen PDFs")
+        self.assertIn("used 1 of 3 chosen PDFs",
+                      confidence_note({"claims": 1, "backed": 1, "docs_chosen": 3, "docs_used": 1}))
+
+
 if __name__ == "__main__":
     unittest.main()

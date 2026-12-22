@@ -901,8 +901,9 @@ DocuMind/
 │       └── tasks.py                  # ingest_pdf + gaps / contradictions / source guide
 │
 ├── tests/
+│   ├── test_answer_check.py          # 18 tests: confidence = how well the PDFs back the answer
 │   ├── test_doc_scope.py             # 24 tests: ask-about-chosen-documents + duplicate uploads
-│   ├── test_scope_frontend.py        # 6 tests: duplicate notice, picker labels, request body
+│   ├── test_scope_frontend.py        # 7 tests: duplicate notice, picker labels, confidence line, request body
 │   ├── test_index_reliability.py     # 16 tests: index consistency + keyword tokenizer
 │   ├── test_answer_format.py         # 40 tests: how answers are rendered in the chat (lists, tables, maths)
 │   ├── test_doc_year.py              # 17 tests: how a document's year is detected
@@ -1194,10 +1195,11 @@ docker compose exec -T backend python -W ignore - < tests/test_session_memory.py
 docker compose exec -T backend python -W ignore - < tests/test_followup.py
 docker compose exec -T backend python -W ignore - < tests/test_contradiction_reliability.py
 docker compose exec -T backend python -W ignore - < tests/test_doc_scope.py
+docker compose exec -T backend python -W ignore - < tests/test_answer_check.py
 ```
 
 The answer renderer (40 tests), the stream reader (6), the year detector (17), the
-timeline sampler (13) and the picker/duplicate helpers (6) need nothing but Python, so run them from the project folder:
+timeline sampler (13) and the picker/duplicate/confidence helpers (7) need nothing but Python, so run them from the project folder:
 
 ```bash
 python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year tests.test_doc_sampling tests.test_scope_frontend -v
@@ -1225,7 +1227,11 @@ python -m unittest tests.test_answer_format tests.test_stream_client tests.test_
 - **The sources arrive after the text.** The answer streams live, but citations, quotes and
   follow-ups are built from the finished answer, so the "Adding sources…" step takes a few
   seconds at the end (longer for answers with many citations).
-- **The confidence number measures evidence match, not correctness.**
+- **Confidence checks the answer against the PDFs, by wording and numbers.** Each statement must
+  share most of its words with the passages it cites, and every number in it must appear there
+  (otherwise a cross-encoder judges whether the passage backs it). It catches wrong numbers and
+  claims the PDFs never make, but it cannot catch a statement that reuses the PDF's words with
+  the meaning reversed. It costs no extra model requests.
 - **Contradictions compare every pair of documents.** Fine for a handful, quadratic for many.
 - **Timeline years are a best guess from the first pages.** They come from copyright and
   publication notices, dated first-page lines, and the file name, and each timeline card says which.

@@ -37,7 +37,8 @@ class StreamLiveTests(unittest.TestCase):
                     raise RuntimeError("boom")
                 yield "token", t
 
-        fmt = formatter or (lambda s: {**s, "citations": [{"number": 1}], "follow_up_questions": ["next?"]})
+        fmt = formatter or (lambda s: {**s, "citations": [{"number": 1}], "follow_up_questions": ["next?"],
+                                       "confidence": 0.76, "confidence_detail": {"claims": 1, "backed": 1}})
         with mock.patch.object(q, "prepare_chain") as chain, \
              mock.patch.object(q, "stream_answer", fake_stream), \
              mock.patch.object(q, "formatter_node", fmt), \
@@ -58,6 +59,7 @@ class StreamLiveTests(unittest.TestCase):
         meta = events[-2]
         self.assertEqual(meta["citations"], [{"number": 1}])
         self.assertEqual(meta["follow_up_questions"], ["next?"])
+        self.assertEqual(meta["confidence_detail"], {"claims": 1, "backed": 1})
         self.assertEqual(meta["confidence"], round(0.05 + 15 / 20 * 0.94, 2))
 
     def test_finished_answer_is_saved_once(self):
