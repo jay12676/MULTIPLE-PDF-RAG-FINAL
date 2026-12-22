@@ -32,6 +32,14 @@ def build_messages(state: QAState) -> list:
     if understood.strip() != state["user_query"].strip():
         question += f"(Understood as: {understood})\n"
 
+    # When the user picked documents, say so: "both files" / "the PPTs" mean these.
+    chosen = state.get("scope_names") or []
+    scope_line = (
+        f"The user chose to ask only about: {', '.join(chosen)}. "
+        f"Phrases like \"both documents\" or \"the files\" refer to these.\n\n"
+        if chosen else ""
+    )
+
     messages = [{"role": "system", "content": _SYSTEM}]
     messages += history
     messages.append({
@@ -40,6 +48,7 @@ def build_messages(state: QAState) -> list:
             f"Evidence from documents:\n\n"
             f"{state['aggregated_evidence']}\n\n"
             f"---\n\n"
+            f"{scope_line}"
             f"{question}\n"
             f"Answer using ONLY the evidence above. Cite sources with [number]."
         ),

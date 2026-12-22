@@ -41,10 +41,12 @@ class APIClient:
                 timeout=120,
             )
         except requests.RequestException as e:
-            return {"accepted": [], "rejected": [], "error": str(e)}
+            return {"accepted": [], "rejected": [], "duplicates": [], "error": str(e)}
         if not resp.ok:
-            return {"accepted": [], "rejected": [], "error": _error_detail(resp)}
-        return _safe_json(resp, {"accepted": [], "rejected": []})
+            return {"accepted": [], "rejected": [], "duplicates": [], "error": _error_detail(resp)}
+        result = _safe_json(resp, {"accepted": [], "rejected": []})
+        result.setdefault("duplicates", [])
+        return result
 
     def get_job_status(self, job_id: str) -> dict:
         try:
@@ -102,16 +104,19 @@ class APIClient:
 
     # ── Query ───────────────────────────────────────────────────────────
 
-    def query_stream(self, question: str, project_id: str, session_id: str):
-        """Returns a streaming response object."""
+    def query_stream(self, question: str, project_id: str, session_id: str, doc_ids=None):
+        """Returns a streaming response object. `doc_ids` limits the search to those documents."""
+        body = {
+            "question":   question,
+            "project_id": project_id,
+            "session_id": session_id,
+            "stream":     True,
+        }
+        if doc_ids:
+            body["doc_ids"] = list(doc_ids)
         return requests.post(
             f"{self.base_url}/query",
-            json={
-                "question":   question,
-                "project_id": project_id,
-                "session_id": session_id,
-                "stream":     True,
-            },
+            json=body,
             stream=True,
             timeout=120,
         )

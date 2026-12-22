@@ -6,7 +6,9 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from api_client import api
-from formatting import format_answer, scan_notice, scan_summary, short_name, trim_partial
+from formatting import (duplicate_notice, format_answer, scan_notice,
+                        scan_summary, scope_caption, scope_labels, short_name, trim_partial,
+                        unique_document_count)
 
 
 @st.cache_data(ttl=8, show_spinner=False)
@@ -46,8 +48,10 @@ def _reset_project_state(project_id: str):
     """Switch project: drop everything that belongs to the previous one."""
     st.session_state["project_id"] = project_id
     st.session_state["session_id"] = str(uuid.uuid4())
-    for key in ("messages", "upload_jobs", "failed_uploads"):
+    for key in ("messages", "upload_jobs", "failed_uploads", "skipped_uploads"):
         st.session_state[key] = []
+    st.session_state["scope_custom"] = False
+    st.session_state.pop("chat_scope", None)
     for key in ("questions_cache", "questions_topic", "insights_cache",
                 "insights_topic", "timeline_events", "collection_brief"):
         st.session_state.pop(key, None)
@@ -300,6 +304,8 @@ def _init_state():
         "messages":      [],       # {"role": "user|assistant", "content": "...", "meta": {...}}
         "upload_jobs":   [],       # [{"filename": ..., "job_id": ..., "doc_id": ...}]
         "failed_uploads": [],      # [{"filename": ..., "error": ...}]
+        "skipped_uploads": [],     # [{"filename": ..., "duplicate_of": ...}] already-uploaded files
+        "scope_custom":  False,    # True once the user edits the "Ask about" picker
         "uploader_key":  0,        # bumping this resets (empties) the file uploader
         "pending_input": "",       # pre-filled from follow-up button click
     }
@@ -413,6 +419,9 @@ with st.sidebar:
         for item in result.get("accepted", []):
             st.session_state["upload_jobs"].append(item)
 
+        for dup in result.get("duplicates", []):
+            st.session_state["skipped_uploads"].append(dup)
+
         for name in result.get("rejected", []):
             # kept in session state so the message survives the uploader reset below
             st.session_state["failed_uploads"].append(
@@ -421,7 +430,7 @@ with st.sidebar:
 
         # Empty the uploader once files were accepted, so a second click can't
         # queue the same PDFs again (that used to block the worker for minutes).
-        if result.get("accepted"):
+        if result.get("accepted") or result.get("duplicates"):
             _get_docs.clear()
             st.session_state["uploader_key"] += 1
             st.rerun()
@@ -437,6 +446,12 @@ with st.sidebar:
             st.error(f"✗ {f['filename']}: {f['error']}")
         if st.button("Dismiss errors", key="dismiss_failed"):
             st.session_state["failed_uploads"] = []
+            st.rerun()
+
+    if st.session_state["skipped_uploads"]:
+        st.info(duplicate_notice(st.session_state["skipped_uploads"]))
+        if st.button("Dismiss", key="dismiss_skipped"):
+            st.session_state["skipped_uploads"] = []
             st.rerun()
 
     st.markdown('<hr class="custom-divider">', unsafe_allow_html=True)
@@ -469,6 +484,8 @@ with st.sidebar:
                         f'margin-bottom:6px;">{esc(doc["filename"])}</div>',
                         unsafe_allow_html=True,
                     )
+                    if doc.get("duplicate_of"):
+                        st.caption(f"Same file as \"{doc['duplicate_of']}\". You can delete this copy.")
                     guide = _get_guide(doc["doc_id"])
                     if guide.get("summary"):
                         st.markdown(
@@ -560,6 +577,39 @@ with tab_chat:
     # ════════════════════════════════════════════════════════════════════════
     # MESSAGE AREA — scrollable container (messages grow upward from bottom)
     # ════════════════════════════════════════════════════════════════════════
+    # ── "Ask about" picker: limit the search to chosen documents ─────────────
+    _indexed_docs = [d for d in _get_docs(st.session_state["project_id"]) if d["status"] == "indexed"]
+    _labels       = scope_labels(_indexed_docs)
+    _valid_ids    = [d["doc_id"] for d in _indexed_docs]
+
+    def _scope_edited():
+        st.session_state["scope_custom"] = True
+
+    if len(_valid_ids) >= 2:
+        if st.session_state["scope_custom"]:
+            st.session_state["chat_scope"] = [
+                i for i in st.session_state.get("chat_scope", []) if i in _valid_ids
+            ]
+        else:
+            st.session_state["chat_scope"] = list(_valid_ids)
+        st.multiselect(
+            "Ask about",
+            options=_valid_ids,
+            format_func=lambda i: _labels.get(i, i),
+            key="chat_scope",
+            on_change=_scope_edited,
+            help="Pick the documents the answer should come from. All are used by default.",
+        )
+        if not st.session_state["chat_scope"]:
+            st.caption("Nothing picked, so every document will be searched.")
+
+    def _scope_doc_ids():
+        """Ids to send with a question, or None when every document should be searched."""
+        if len(_valid_ids) < 2 or not st.session_state["scope_custom"]:
+            return None
+        picked = [i for i in st.session_state.get("chat_scope", []) if i in _valid_ids]
+        return picked if 0 < len(picked) < len(_valid_ids) else None
+
     chat_box = None
     if not st.session_state["messages"]:
         st.markdown("""
@@ -591,6 +641,9 @@ with tab_chat:
                         f'<div class="assistant-bubble">{clean_text}</div>',
                         unsafe_allow_html=True,
                     )
+
+                    if msg.get("scope"):
+                        st.caption(scope_caption(msg["scope"]))
 
                     meta      = msg.get("meta", {})
                     citations = meta.get("citations", [])
@@ -744,11 +797,13 @@ with tab_chat:
         metadata    = {}
         stage       = "searching"
         _paint("", stage)
+        _chat_doc_ids = _scope_doc_ids()
         try:
             response = api.query_stream(
                 question,
                 st.session_state["project_id"],
                 st.session_state["session_id"],
+                doc_ids=_chat_doc_ids,
             )
             last_paint = 0.0
             for event in api.iter_stream(response):
@@ -778,6 +833,7 @@ with tab_chat:
             "role":    "assistant",
             "content": full_answer,
             "meta":    metadata,
+            "scope":   [_labels[i].replace(" · copy", "") for i in (_chat_doc_ids or []) if i in _labels],
         })
         st.rerun()
 
@@ -863,14 +919,15 @@ with tab_contra:
     _all_docs  = _get_docs(st.session_state["project_id"])
     _indexed   = [d for d in _all_docs if d["status"] == "indexed"]
     _unique_names = set(d["filename"] for d in _indexed)
+    _unique_count = unique_document_count(_indexed)
 
-    if len(_unique_names) < 2:
+    if _unique_count < 2:
         st.markdown(
             f'<div style="background:#1A1000;border:1px solid #7C4A00;border-left:4px solid #FBBF24;'
             f'border-radius:8px;padding:14px 18px;margin:10px 0;">'
             f'<div style="color:#FBBF24;font-weight:700;margin-bottom:4px;">⚠️ Need at least 2 different PDFs</div>'
             f'<div style="color:#A0AEC0;font-size:0.85rem;">'
-            f'You currently have <b style="color:#FBBF24">{len(_unique_names)}</b> unique document(s): '
+            f'You currently have <b style="color:#FBBF24">{_unique_count}</b> unique document(s): '
             f'{esc(", ".join(_unique_names)) or "none"}.<br>'
             f'Upload and index <b>at least 2 different PDFs</b> to compare them for contradictions.'
             f'</div></div>',
@@ -887,11 +944,11 @@ with tab_contra:
 
     contradictions = (
         _get_contradictions(st.session_state["project_id"])
-        if len(_unique_names) >= 2 else []
+        if _unique_count >= 2 else []
     )
     contra_status = (
         _get_contra_status(st.session_state["project_id"])
-        if len(_unique_names) >= 2 else {}
+        if _unique_count >= 2 else {}
     )
 
     # A scan that could not finish must never look like "nothing found"
@@ -912,9 +969,9 @@ with tab_contra:
         )
 
     if not contradictions:
-        if len(_unique_names) >= 2 and _notice:
+        if _unique_count >= 2 and _notice:
             pass        # the warning above already says why the list is empty
-        elif len(_unique_names) >= 2 and contra_status.get("scanned"):
+        elif _unique_count >= 2 and contra_status.get("scanned"):
             st.markdown("""
             <div class="empty-state">
                 <div class="empty-icon">✅</div>
@@ -922,7 +979,7 @@ with tab_contra:
                 Every passage comparison in the last scan completed.</p>
             </div>
             """, unsafe_allow_html=True)
-        elif len(_unique_names) >= 2:
+        elif _unique_count >= 2:
             st.markdown("""
             <div class="empty-state">
                 <div class="empty-icon">⏳</div>
@@ -1100,6 +1157,7 @@ with tab_questions:
                                 q["question"],
                                 st.session_state["project_id"],
                                 st.session_state["session_id"],
+                                doc_ids=_scope_doc_ids(),
                             )
                             full_answer, metadata = api.parse_stream(resp)
                         except Exception as e:

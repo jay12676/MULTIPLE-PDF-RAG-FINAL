@@ -3,7 +3,7 @@ import os
 import pickle
 import threading
 import time
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import faiss
 import numpy as np
@@ -44,6 +44,7 @@ class VectorStore:
     HNSW_M = 32              # connections per node (higher = more accurate, more RAM)
     EF_CONSTRUCTION = 200    # build-time accuracy
     EF_SEARCH = 50           # query-time accuracy
+    BRUTE_FORCE_MAX = 5000   # restricted to this many vectors or fewer: score them all exactly
 
     def __init__(self):
         self._indexes: dict[str, faiss.Index] = {}
@@ -138,10 +139,14 @@ class VectorStore:
         project_id: str,
         query_embedding: np.ndarray,   # shape (1, 384)
         top_k: int = 50,
+        allowed_ids: Optional[Set[str]] = None,
     ) -> List[Tuple[str, float]]:
         """
         Returns list of (chunk_id, score) sorted best-first.
-        Score is cosine similarity (0–1, higher = more relevant).
+        The score is the squared distance to the query: SMALLER = more relevant.
+
+        `allowed_ids` restricts the search to those chunks (a document picker). The filter
+        is applied inside the search, so a large document cannot crowd a small one out.
         """
         with self._mutex:
             self._load(project_id)
@@ -151,6 +156,9 @@ class VectorStore:
         if index.ntotal == 0:
             return []
 
+        if allowed_ids is not None:
+            return self._search_subset(index, id_map, query_embedding, top_k, allowed_ids)
+
         k = min(top_k, index.ntotal)
         scores, positions = index.search(query_embedding, k)
 
@@ -159,6 +167,32 @@ class VectorStore:
             if 0 <= pos < len(id_map):
                 results.append((id_map[pos], float(score)))
         return results
+
+    def _search_subset(self, index, id_map, query_embedding, top_k, allowed_ids):
+        """Best chunks among `allowed_ids` only."""
+        positions = [i for i, cid in enumerate(id_map) if i < index.ntotal and cid in allowed_ids]
+        if not positions:
+            return []
+        k = min(top_k, len(positions))
+        query = np.asarray(query_embedding, dtype=np.float32).reshape(1, -1)
+
+        if len(positions) <= self.BRUTE_FORCE_MAX:
+            # Small enough to be exact: measure the distance to every allowed vector.
+            vectors = np.vstack([index.reconstruct(i) for i in positions])
+            distance = ((vectors - query) ** 2).sum(axis=1)
+            best = np.argsort(distance)[:k]
+            return [(id_map[positions[i]], float(distance[i])) for i in best]
+
+        # Very large selection: let FAISS filter while it walks the graph.
+        params = faiss.SearchParametersHNSW()
+        params.sel = faiss.IDSelectorBatch(np.asarray(positions, dtype=np.int64))
+        params.efSearch = max(self.EF_SEARCH, min(4 * k, 1000))
+        scores, found = index.search(query, k, params=params)
+        return [
+            (id_map[pos], float(score))
+            for score, pos in zip(scores[0], found[0])
+            if 0 <= pos < len(id_map)
+        ]
 
     # ------------------------------------------------------------------
     # Delete

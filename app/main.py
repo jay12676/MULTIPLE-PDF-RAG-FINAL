@@ -34,7 +34,27 @@ async def startup():
     """Create DB tables and sync DB with files on disk."""
     create_tables()
     _sync_deleted_files()
+    _backfill_content_hashes()
     _upgrade_keyword_indexes()
+
+
+def _backfill_content_hashes():
+    """Fingerprint documents uploaded before duplicate detection existed (needs their PDF on disk)."""
+    from app.storage.file_hash import sha256_file
+    db = SessionLocal()
+    try:
+        todo = [d for d in db.query(models.Document).filter(models.Document.content_hash.is_(None)).all()
+                if d.file_path and os.path.exists(d.file_path)]
+        for doc in todo:
+            doc.content_hash = sha256_file(doc.file_path)
+        if todo:
+            db.commit()
+            logger.info(f"[startup] fingerprinted {len(todo)} existing document(s)")
+    except Exception as e:
+        db.rollback()
+        logger.error(f"[startup] fingerprinting existing documents failed: {e}")
+    finally:
+        db.close()
 
 
 def _sync_deleted_files():

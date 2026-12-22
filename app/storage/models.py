@@ -27,6 +27,9 @@ class Document(Base):
     title       = Column(String)
     page_count  = Column(Integer, default=0)
     file_path   = Column(String)
+    # SHA-256 of the uploaded file: the same PDF uploaded twice is recognised by it,
+    # whatever the file is called ("report.pdf" and "report (1).pdf").
+    content_hash = Column(String, index=True)
 
     # queued | processing | indexed | failed
     status      = Column(String, default="queued")

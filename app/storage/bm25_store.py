@@ -4,7 +4,7 @@ import pickle
 import re
 import threading
 import unicodedata
-from typing import Callable, Dict, List, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from rank_bm25 import BM25Okapi
 
@@ -208,10 +208,12 @@ class BM25Store:
         project_id: str,
         query: str,
         top_k: int = 50,
+        allowed_ids: Optional[Set[str]] = None,
     ) -> List[Tuple[str, float]]:
         """
         Returns list of (chunk_id, score) sorted best-first.
         Only returns chunks with score > 0 (i.e. at least one keyword matched).
+        `allowed_ids` restricts the result to those chunks (a document picker).
         """
         with self._mutex:
             self._load(project_id)
@@ -225,10 +227,12 @@ class BM25Store:
         tokenized_query = tokenizer(query)
         scores = index.get_scores(tokenized_query)
 
+        candidates = range(len(scores))
+        if allowed_ids is not None:
+            candidates = [i for i in candidates if i < len(chunk_ids) and chunk_ids[i] in allowed_ids]
+
         # sort indices by score descending, keep top_k
-        ranked = sorted(
-            range(len(scores)), key=lambda i: scores[i], reverse=True
-        )[:top_k]
+        ranked = sorted(candidates, key=lambda i: scores[i], reverse=True)[:top_k]
 
         return [
             (chunk_ids[i], float(scores[i]))

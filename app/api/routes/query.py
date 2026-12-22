@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+from typing import List, Optional
 
 import groq
 from fastapi import APIRouter
@@ -27,6 +28,8 @@ class QueryRequest(BaseModel):
     session_id: str  = "default"
     top_k:      int  = 20
     stream:     bool = True
+    # Ask only about these documents (their doc_ids). None or empty = every document.
+    doc_ids:    Optional[List[str]] = None
 
 
 # ── Endpoint ────────────────────────────────────────────────────────────────
@@ -59,6 +62,8 @@ def query(req: QueryRequest):
         "project_id":           req.project_id,
         "session_id":           req.session_id,
         "conversation_history": history,
+        "doc_ids":              [d for d in (req.doc_ids or []) if d],
+        "scope_names":          [],
         "standalone_query":     req.question,
         "sub_questions":        [],
         "retrieved_chunks":     [],

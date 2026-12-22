@@ -1,4 +1,4 @@
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from app.ingestion.embedder import embedder
 from app.storage.bm25_store import bm25_store
@@ -9,6 +9,7 @@ def hybrid_search(
     project_id: str,
     query: str,
     top_k: int = 100,
+    allowed_ids: Optional[Set[str]] = None,
 ) -> List[Tuple[str, float]]:
     """
     Runs FAISS (dense) + BM25 (sparse) search in parallel and merges
@@ -18,14 +19,17 @@ def hybrid_search(
       FAISS  → "medication side effects" matches "drug adverse reactions"  (meaning)
       BM25   → "FDA"  only matches chunks that literally say "FDA"          (exact words)
 
+    `allowed_ids` limits both searches to those chunks (the chat's document picker);
+    None searches the whole project.
+
     Returns list of (chunk_id, rrf_score) sorted best-first, length = top_k.
     """
     # Dense search — embed query then search FAISS
     query_vec    = embedder.embed_query(query)
-    dense_hits   = vector_store.search(project_id, query_vec, top_k=30)
+    dense_hits   = vector_store.search(project_id, query_vec, top_k=30, allowed_ids=allowed_ids)
 
     # Sparse search — BM25 keyword matching
-    sparse_hits  = bm25_store.search(project_id, query, top_k=30)
+    sparse_hits  = bm25_store.search(project_id, query, top_k=30, allowed_ids=allowed_ids)
 
     # Merge with RRF
     return _rrf(dense_hits, sparse_hits, top_k=top_k)

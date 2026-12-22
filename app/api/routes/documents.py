@@ -1,5 +1,6 @@
 import json
 import os
+from datetime import datetime
 
 from fastapi import APIRouter, HTTPException
 
@@ -56,14 +57,27 @@ def list_documents(project_id: str):
                 rebuild_project_indexes(db, project_id)
         # ────────────────────────────────────────────────────────────────
 
+        # A file that is byte-identical to an earlier upload is a copy of it. The oldest one
+        # is "the original"; a failed upload never counts (it is not really there).
+        originals: dict = {}
+        for d in sorted(docs, key=lambda d: (d.upload_date or datetime.min, d.doc_id)):
+            if d.content_hash and d.status != "failed":
+                originals.setdefault(d.content_hash, d)
+
+        def _copy_of(d):
+            first = originals.get(d.content_hash) if d.content_hash else None
+            return first.filename if first is not None and first.doc_id != d.doc_id else None
+
         return [
             {
-                "doc_id":      d.doc_id,
-                "filename":    d.filename,
-                "title":       d.title,
-                "page_count":  d.page_count,
-                "status":      d.status,
-                "upload_date": d.upload_date.isoformat() if d.upload_date else None,
+                "doc_id":       d.doc_id,
+                "filename":     d.filename,
+                "title":        d.title,
+                "page_count":   d.page_count,
+                "status":       d.status,
+                "upload_date":  d.upload_date.isoformat() if d.upload_date else None,
+                "content_hash": d.content_hash,
+                "duplicate_of": _copy_of(d),
             }
             for d in docs
         ]

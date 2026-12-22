@@ -1,0 +1,56 @@
+"""Host tests (no backend needed): duplicate notices, scope labels, request bodies."""
+import os, sys, unittest
+from unittest import mock
+
+sys.path.append(os.path.join(os.path.dirname(__file__), "..", "frontend"))
+
+from formatting import duplicate_notice, scope_caption, scope_labels, unique_document_count  # noqa: E402
+import api_client  # noqa: E402
+
+
+class FormattingTests(unittest.TestCase):
+    def test_duplicate_notice(self):
+        self.assertEqual(duplicate_notice([]), "")
+        one = duplicate_notice([{"filename": "b.pdf", "duplicate_of": "a.pdf"}])
+        self.assertIn('"b.pdf" is the same file as "a.pdf"', one)
+        two = duplicate_notice([{"filename": "b.pdf", "duplicate_of": "a.pdf"},
+                                {"filename": "d.pdf", "duplicate_of": "c.pdf"}])
+        self.assertIn("already uploaded", two); self.assertIn("d.pdf", two)
+
+    def test_scope_caption(self):
+        self.assertEqual(scope_caption([]), "")
+        self.assertEqual(scope_caption(["a.pdf", "b.pdf"]), "📚 Asked about: a.pdf, b.pdf")
+
+    def test_labels_mark_copies_only(self):
+        docs = [{"doc_id": "1", "filename": "a.pdf", "content_hash": "h"},
+                {"doc_id": "2", "filename": "a (1).pdf", "content_hash": "h"},
+                {"doc_id": "3", "filename": "b.pdf", "content_hash": None}]
+        labels = scope_labels(docs)
+        self.assertEqual(labels["1"], "a.pdf")
+        self.assertTrue(labels["2"].endswith(" · copy"))
+        self.assertEqual(labels["3"], "b.pdf")
+
+    def test_unique_count_merges_copies(self):
+        docs = [{"filename": "a", "content_hash": "h"}, {"filename": "b", "content_hash": "h"},
+                {"filename": "c"}, {"filename": "c"}]
+        self.assertEqual(unique_document_count(docs), 2)
+
+
+class ClientTests(unittest.TestCase):
+    def test_doc_ids_sent_only_when_given(self):
+        api = api_client.APIClient()
+        with mock.patch.object(api_client.requests, "post") as post:
+            api.query_stream("q", "p", "s")
+            self.assertNotIn("doc_ids", post.call_args.kwargs["json"])
+            api.query_stream("q", "p", "s", doc_ids=["x", "y"])
+            self.assertEqual(post.call_args.kwargs["json"]["doc_ids"], ["x", "y"])
+
+    def test_upload_result_always_has_duplicates(self):
+        api = api_client.APIClient()
+        with mock.patch.object(api_client.requests, "post", side_effect=api_client.requests.RequestException("x")):
+            f = mock.Mock(); f.name = "a.pdf"; f.getvalue.return_value = b"1"
+            self.assertEqual(api.upload_pdfs([f], "p")["duplicates"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

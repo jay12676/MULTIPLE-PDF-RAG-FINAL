@@ -1,26 +1,52 @@
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Dict, List
+from typing import Dict, List, Optional, Set
 
 from app.reasoning.state import QAState
 from app.retrieval.hybrid_search import hybrid_search
 from app.retrieval.reranker import reranker
 from app.retrieval.chunk_filter import is_low_value_text
 from app.retrieval.context_assembler import assemble_context, RetrievedChunk
+from app.retrieval.scope import resolve_scope
 
 logger = logging.getLogger(__name__)
 
 
-def _retrieve_for_subq(project_id: str, sub_q: str) -> List[RetrievedChunk]:
+def _text_key(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip().lower()
+
+
+def _dedupe_by_text(chunks: List[RetrievedChunk]) -> List[RetrievedChunk]:
+    """
+    Keep the first (best-ranked) chunk of each distinct text.
+
+    The same PDF uploaded twice has identical chunks in both copies; without this they
+    would take two evidence slots and be cited twice for one passage.
+    """
+    seen: Set[str] = set()
+    unique = []
+    for chunk in chunks:
+        key = _text_key(chunk.text)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(chunk)
+    return unique
+
+
+def _retrieve_for_subq(
+    project_id: str, sub_q: str, allowed_ids: Optional[Set[str]] = None
+) -> List[RetrievedChunk]:
     """
     Full retrieval pipeline for a single sub-question.
 
-    hybrid_search()    → top-100 by FAISS + BM25 + RRF
+    hybrid_search()    → top-100 by FAISS + BM25 + RRF  (only inside `allowed_ids` if given)
     assemble_context() → fetch chunk text from SQLite (top-25)
     reranker.rerank()  → cross-encoder scores → keeps top-10
     """
-    hits = hybrid_search(project_id, sub_q, top_k=100)
-    candidates = assemble_context(hits[:40])
+    hits = hybrid_search(project_id, sub_q, top_k=100, allowed_ids=allowed_ids)
+    candidates = _dedupe_by_text(assemble_context(hits[:40]))
     # Drop bibliography / table-of-contents chunks so they don't take evidence
     # slots or show up as junk citations. Keep them only if nothing else matched.
     useful = [c for c in candidates if not is_low_value_text(c.text, c.section)]
@@ -47,11 +73,15 @@ def retriever_node(state: QAState) -> QAState:
     project_id    = state["project_id"]
     sub_questions = state["sub_questions"]
 
+    # Documents the user ticked in the chat (None = ask about everything)
+    scope = resolve_scope(project_id, state.get("doc_ids"))
+    allowed = scope.chunk_ids if scope is not None else None
+
     seen: Dict[str, RetrievedChunk] = {}
 
     with ThreadPoolExecutor(max_workers=min(4, len(sub_questions))) as executor:
         futures = {
-            executor.submit(_retrieve_for_subq, project_id, sub_q): sub_q
+            executor.submit(_retrieve_for_subq, project_id, sub_q, allowed): sub_q
             for sub_q in sub_questions
         }
         for future in as_completed(futures):
@@ -62,11 +92,17 @@ def retriever_node(state: QAState) -> QAState:
             except Exception as e:
                 logger.warning(f"Sub-question retrieval failed: {e}")
 
-    final_chunks = sorted(seen.values(), key=lambda c: c.score, reverse=True)[:6]
+    ranked = sorted(seen.values(), key=lambda c: c.score, reverse=True)
+    final_chunks = _dedupe_by_text(ranked)[:6]
 
     logger.info(
         f"Retrieved {len(final_chunks)} unique chunks "
         f"from {len(sub_questions)} sub-questions"
+        + (f" (only inside: {', '.join(scope.names)})" if scope is not None else "")
     )
 
-    return {**state, "retrieved_chunks": final_chunks}
+    return {
+        **state,
+        "retrieved_chunks": final_chunks,
+        "scope_names": scope.names if scope is not None else [],
+    }

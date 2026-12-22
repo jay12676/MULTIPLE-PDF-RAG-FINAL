@@ -231,6 +231,46 @@ def short_name(name: str, limit: int = 22) -> str:
     return name[: limit - tail - 1] + "…" + name[-tail:]
 
 
+# ── Duplicate uploads and document scope ─────────────────────────────────────
+
+def duplicate_notice(duplicates) -> str:
+    """One plain sentence for files the backend skipped because they were already uploaded."""
+    items = [d for d in (duplicates or []) if d.get("filename")]
+    if not items:
+        return ""
+    parts = [f'"{d["filename"]}" is the same file as "{d.get("duplicate_of") or "one you uploaded"}"'
+             for d in items]
+    head = "Skipped, already uploaded: " if len(items) > 1 else "Skipped, "
+    return head + "; ".join(parts) + ". Nothing new was added."
+
+
+def scope_caption(names) -> str:
+    """Line shown under an answer that was limited to chosen documents."""
+    names = [str(n) for n in (names or []) if n]
+    if not names:
+        return ""
+    return "📚 Asked about: " + ", ".join(short_name(n, 30) for n in names)
+
+
+def scope_labels(docs) -> dict:
+    """doc_id → label for the picker; the later copy of an identical file is marked."""
+    labels, seen = {}, set()
+    for d in docs:
+        label = short_name(d.get("filename", ""), 34)
+        key = d.get("content_hash")
+        if key and key in seen:
+            label += " · copy"
+        elif key:
+            seen.add(key)
+        labels[d["doc_id"]] = label
+    return labels
+
+
+def unique_document_count(docs) -> int:
+    """Distinct files: identical copies (same fingerprint) count once."""
+    return len({d.get("content_hash") or d.get("filename") for d in docs})
+
+
 # ── Contradiction scan status ────────────────────────────────────────────────
 
 _SCAN_WHY = {

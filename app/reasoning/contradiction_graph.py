@@ -210,10 +210,18 @@ def load_chunks(state: ContradictionState) -> ContradictionState:
         docs = (
             db.query(models.Document)
             .filter_by(project_id=state["project_id"], status="indexed")
+            .order_by(models.Document.upload_date)
             .all()
         )
         doc_chunks: dict = {}
+        seen_files: set = set()
         for doc in docs:
+            # An identical copy of a document cannot contradict it; comparing them would only
+            # spend model calls (and a limited daily quota) on nothing.
+            if doc.content_hash:
+                if doc.content_hash in seen_files:
+                    continue
+                seen_files.add(doc.content_hash)
             rows = (
                 db.query(models.Chunk)
                 .filter_by(doc_id=doc.doc_id, level=3)

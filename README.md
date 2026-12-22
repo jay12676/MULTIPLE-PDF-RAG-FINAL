@@ -516,6 +516,7 @@ PDF received by FastAPI
         │
         ├─ Validate: must be application/pdf
         ├─ Validate: can be opened by PyMuPDF (not corrupted)
+        ├─ Fingerprint the bytes (SHA-256): already in this project? → skip, report under "duplicates"
         ├─ Assign document_id (UUID)
         ├─ Save to data/uploads/{doc_id}.pdf
         └─ Queue Celery task → return job_id instantly
@@ -848,8 +849,8 @@ DocuMind/
 │   ├── config.py                     # settings loaded from .env
 │   │
 │   ├── api/routes/
-│   │   ├── upload.py                 # POST /upload — PDF only
-│   │   ├── query.py                  # POST /query — SSE answer
+│   │   ├── upload.py                 # POST /upload — PDF only, skips identical files
+│   │   ├── query.py                  # POST /query — SSE answer (optional doc_ids)
 │   │   ├── documents.py              # GET /documents, DELETE /documents/{doc_id}
 │   │   ├── jobs.py                   # GET /jobs/{job_id}
 │   │   ├── contradictions.py         # GET /contradictions, POST /contradictions/run
@@ -867,13 +868,15 @@ DocuMind/
 │   ├── storage/
 │   │   ├── vector_store.py           # FAISS HNSW per project, atomic writes
 │   │   ├── bm25_store.py             # BM25 per project, punctuation-aware tokenizer
+│   │   ├── file_hash.py              # SHA-256 fingerprint used to spot duplicate uploads
 │   │   ├── index_rebuild.py          # one shared rebuild (re-uses stored vectors)
 │   │   ├── locks.py                  # per-project Redis lock for index writers
 │   │   ├── db.py                     # SQLAlchemy setup
 │   │   └── models.py                 # Document, Chunk, Contradiction, KnowledgeGap,
 │   │                                 # Insight, SmartQuestion, SourceGuide, AuditLog
 │   ├── retrieval/
-│   │   ├── hybrid_search.py          # FAISS + BM25 + RRF
+│   │   ├── hybrid_search.py          # FAISS + BM25 + RRF (can be limited to chosen chunks)
+│   │   ├── scope.py                  # chosen documents -> the chunk ids a search may use
 │   │   ├── reranker.py               # cross-encoder
 │   │   ├── context_assembler.py      # chunk_id -> text + metadata from SQLite
 │   │   └── chunk_filter.py           # drops contents pages and bibliographies
@@ -898,6 +901,8 @@ DocuMind/
 │       └── tasks.py                  # ingest_pdf + gaps / contradictions / source guide
 │
 ├── tests/
+│   ├── test_doc_scope.py             # 24 tests: ask-about-chosen-documents + duplicate uploads
+│   ├── test_scope_frontend.py        # 6 tests: duplicate notice, picker labels, request body
 │   ├── test_index_reliability.py     # 16 tests: index consistency + keyword tokenizer
 │   ├── test_answer_format.py         # 36 tests: how answers are rendered in the chat
 │   ├── test_doc_year.py              # 17 tests: how a document's year is detected
@@ -927,9 +932,9 @@ DocuMind/
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| POST | `/upload` | Upload PDFs (PDF only, any count) |
+| POST | `/upload` | Upload PDFs (PDF only, any count). A file identical to one already in the project is skipped and listed under `duplicates` |
 | GET | `/jobs/{job_id}` | Upload + indexing progress |
-| POST | `/query` | Ask a question (streaming SSE) |
+| POST | `/query` | Ask a question (streaming SSE). Optional `doc_ids` limits the search to those documents |
 | GET | `/documents` | List indexed PDFs in a project |
 | DELETE | `/documents/{doc_id}` | Remove a PDF (fast: no re-embedding) |
 | GET | `/contradictions` | Get detected contradictions (results of deleted documents are never shown) |
@@ -1188,18 +1193,28 @@ docker compose exec -T backend python -W ignore - < tests/test_streaming.py
 docker compose exec -T backend python -W ignore - < tests/test_session_memory.py
 docker compose exec -T backend python -W ignore - < tests/test_followup.py
 docker compose exec -T backend python -W ignore - < tests/test_contradiction_reliability.py
+docker compose exec -T backend python -W ignore - < tests/test_doc_scope.py
 ```
 
-The answer renderer (36 tests), the stream reader (6), the year detector (17) and the
-timeline sampler (13) need nothing but Python, so run them from the project folder:
+The answer renderer (36 tests), the stream reader (6), the year detector (17), the
+timeline sampler (13) and the picker/duplicate helpers (6) need nothing but Python, so run them from the project folder:
 
 ```bash
-python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year tests.test_doc_sampling -v
+python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year tests.test_doc_sampling tests.test_scope_frontend -v
 ```
 
 ---
 
 ## Known Limitations
+
+- **Duplicate detection is exact.** Only a byte-identical file is recognised (any file name). The
+  same document re-exported or re-saved gives different bytes and is treated as new. Copies that
+  were uploaded before this feature are fingerprinted at startup, but are not removed: delete the
+  extra one with the 🗑 button. Identical copies are never compared with each other for
+  contradictions.
+- **"Ask about" is a filter, not a hint.** With documents ticked, retrieval only looks inside
+  them, so a question they cannot answer gets a weak answer instead of one from another file.
+  Untick everything (or tick all) to search the whole project again.
 
 - **Words split by a PDF line break stay split.** A word hyphenated across two lines
   ("con- troversy") is indexed as two fragments, so a search for the whole word misses it.
