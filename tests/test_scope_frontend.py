@@ -83,5 +83,27 @@ class ChatClientTests(unittest.TestCase):
             self.assertFalse(api.delete_chat("s"))
 
 
+
+class ProjectHelperTests(unittest.TestCase):
+    def test_clean_project_name(self):
+        from formatting import clean_project_name
+        self.assertEqual(clean_project_name("  my internship  "), "my-internship")
+        self.assertEqual(clean_project_name("../../etc"), "etc")
+        self.assertEqual(clean_project_name("!!!"), "")
+        self.assertEqual(len(clean_project_name("a" * 99)), 40)
+
+    def test_project_label(self):
+        from formatting import project_label
+        self.assertEqual(project_label("default_project", {"documents": 5, "chats": 3}),
+                         "default_project · 5 PDFs · 3 chats")
+        self.assertEqual(project_label("p", {"documents": 1, "chats": 0}), "p · 1 PDF")
+        self.assertEqual(project_label("new-one", None), "new-one · new, empty")
+
+    def test_list_projects_survives_a_dead_backend(self):
+        api = api_client.APIClient()
+        with mock.patch.object(api_client.requests, "get", side_effect=api_client.requests.RequestException("x")):
+            self.assertEqual(api.list_projects(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

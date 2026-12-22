@@ -6,7 +6,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from api_client import api
-from formatting import (chat_label, confidence_note, duplicate_notice, format_answer, scan_notice,
+from formatting import (chat_label, clean_project_name, confidence_note, project_label, duplicate_notice, format_answer, scan_notice,
                         scan_summary, scope_caption, scope_labels, short_name, trim_partial,
                         unique_document_count)
 
@@ -38,6 +38,10 @@ def _get_contra_status(project_id: str):
 def _get_gaps(project_id: str):
     return api.get_gaps(project_id)
 
+@st.cache_data(ttl=15, show_spinner=False)
+def _get_projects():
+    return api.list_projects()
+
 @st.cache_data(ttl=30, show_spinner=False)
 def _get_chats(project_id: str):
     return api.list_chats(project_id)
@@ -48,6 +52,7 @@ def _remember_chat():
     if st.session_state.get("messages"):
         st.query_params["chat"] = st.session_state["session_id"]
     _get_chats.clear()
+    _get_projects.clear()
 
 
 def _open_chat(chat: dict) -> bool:
@@ -90,6 +95,7 @@ def _reset_project_state(project_id: str):
     _get_contra_status.clear()
     _get_gaps.clear()
     _get_chats.clear()
+    _get_projects.clear()
     st.query_params.pop("chat", None)
 
 # ── Page config ─────────────────────────────────────────────────────────────
@@ -416,26 +422,53 @@ with st.sidebar:
     # ── Project selector ─────────────────────────────────────────────────────
     st.markdown('<div class="section-label">📁 Project</div>', unsafe_allow_html=True)
 
+    # Every project that holds PDFs or chats; the open one is listed even while empty.
+    _projects = _get_projects()
+    _info = {p["project_id"]: p for p in _projects}
+    _ids = [p["project_id"] for p in _projects]
+    if st.session_state["project_id"] not in _ids:
+        _ids.insert(0, st.session_state["project_id"])
+    st.session_state["project_select"] = st.session_state["project_id"]   # keep the widget in step
+
+    def _pick_project():
+        picked = st.session_state.get("project_select")
+        if picked and picked != st.session_state["project_id"]:
+            _reset_project_state(picked)
+
+    def _create_named_project():
+        raw = st.session_state.get("new_project_name", "")
+        name = clean_project_name(raw)
+        st.session_state["new_project_name"] = ""
+        st.session_state["project_name_error"] = bool(raw.strip()) and not name
+        if name and name != st.session_state["project_id"]:
+            _reset_project_state(name)
+
+    st.selectbox(
+        "Project",
+        options=_ids,
+        key="project_select",
+        format_func=lambda pid: project_label(pid, _info.get(pid)),
+        on_change=_pick_project,
+        label_visibility="collapsed",
+        help="Switch project. A new project appears here once it has a PDF or a chat.",
+    )
+
     col_proj, col_new = st.columns([3, 1])
     with col_proj:
-        project_input = st.text_input(
-            "Project ID",
-            value=st.session_state["project_id"],
+        st.text_input(
+            "New project",
+            key="new_project_name",
+            placeholder="New project name…",
             label_visibility="collapsed",
-            placeholder="project-name",
+            on_change=_create_named_project,
+            help="Type a name and press Enter to start a new project (or open one by its name).",
         )
-        if project_input.strip() and project_input != st.session_state["project_id"]:
-            _reset_project_state(project_input.strip())
-            st.rerun()
     with col_new:
-        if st.button("＋", help="New project"):
+        if st.button("＋", help="New project with a random name"):
             _reset_project_state(f"project-{str(uuid.uuid4())[:6]}")
             st.rerun()
-
-    st.markdown(
-        f'<div class="project-pill">📂 {esc(st.session_state["project_id"])}</div>',
-        unsafe_allow_html=True,
-    )
+    if st.session_state.pop("project_name_error", False):
+        st.caption("Use letters, numbers, - or _ in a project name.")
 
     st.markdown('<hr class="custom-divider">', unsafe_allow_html=True)
 
@@ -472,6 +505,7 @@ with st.sidebar:
         # queue the same PDFs again (that used to block the worker for minutes).
         if result.get("accepted") or result.get("duplicates"):
             _get_docs.clear()
+            _get_projects.clear()
             st.session_state["uploader_key"] += 1
             st.rerun()
 

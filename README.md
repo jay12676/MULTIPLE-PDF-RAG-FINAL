@@ -859,7 +859,8 @@ DocuMind/
 │   │   ├── insights.py               # GET /insights, POST /insights/run
 │   │   ├── timeline.py               # POST /timeline
 │   │   ├── brief.py                  # POST /brief
-│   │   └── chats.py                  # GET /chats, GET /chats/{id}, DELETE /chats/{id}
+│   │   ├── chats.py                  # GET /chats, GET /chats/{id}, DELETE /chats/{id}
+│   │   └── projects.py               # GET /projects (the sidebar's project dropdown)
 │   │
 │   ├── ingestion/
 │   │   ├── pdf_parser.py             # PyMuPDF + OCR, one file handle per thread
@@ -903,10 +904,11 @@ DocuMind/
 │       └── tasks.py                  # ingest_pdf + gaps / contradictions / source guide
 │
 ├── tests/
+│   ├── test_projects.py              # 2 tests: the project list (counts, newest first)
 │   ├── test_chat_history.py          # 12 tests: saving, reopening, continuing and deleting chats
 │   ├── test_answer_check.py          # 18 tests: confidence = how well the PDFs back the answer
 │   ├── test_doc_scope.py             # 24 tests: ask-about-chosen-documents + duplicate uploads
-│   ├── test_scope_frontend.py        # 9 tests: duplicate notice, picker labels, confidence line, chat labels, request body
+│   ├── test_scope_frontend.py        # 12 tests: duplicate notice, picker labels, confidence line, chat and project labels, requests
 │   ├── test_index_reliability.py     # 16 tests: index consistency + keyword tokenizer
 │   ├── test_answer_format.py         # 40 tests: how answers are rendered in the chat (lists, tables, maths)
 │   ├── test_doc_year.py              # 17 tests: how a document's year is detected
@@ -952,6 +954,7 @@ DocuMind/
 | GET | `/chats?project_id=` | Saved chats of a project, most recent first |
 | GET | `/chats/{session_id}` | One saved chat with its answers, sources and confidence |
 | DELETE | `/chats/{session_id}` | Delete a saved chat |
+| GET | `/projects` | Every project with documents or chats, with counts, most recently used first |
 | GET | `/health` | Liveness check (`{"status": "ok"}`) |
 
 Conversation history is kept in Redis per `session_id`, and every answer is written to the `audit_logs` table. Neither has its own endpoint.
@@ -1199,6 +1202,7 @@ well; they fire 40 turns at one session at once and check none is lost. The foll
 docker compose exec -T backend python -W ignore - < tests/test_streaming.py
 docker compose exec -T backend python -W ignore - < tests/test_session_memory.py
 docker compose exec -T backend python -W ignore - < tests/test_chat_history.py
+docker compose exec -T backend python -W ignore - < tests/test_projects.py
 docker compose exec -T backend python -W ignore - < tests/test_followup.py
 docker compose exec -T backend python -W ignore - < tests/test_contradiction_reliability.py
 docker compose exec -T backend python -W ignore - < tests/test_doc_scope.py
@@ -1206,7 +1210,7 @@ docker compose exec -T backend python -W ignore - < tests/test_answer_check.py
 ```
 
 The answer renderer (40 tests), the stream reader (6), the year detector (17), the
-timeline sampler (13) and the picker/duplicate/confidence/chat helpers (9) need nothing but Python, so run them from the project folder:
+timeline sampler (13) and the picker/duplicate/confidence/chat/project helpers (12) need nothing but Python, so run them from the project folder:
 
 ```bash
 python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year tests.test_doc_sampling tests.test_scope_frontend -v
@@ -1215,6 +1219,11 @@ python -m unittest tests.test_answer_format tests.test_stream_client tests.test_
 ---
 
 ## Known Limitations
+
+- **A project exists through what it holds.** The project dropdown lists projects that have a PDF
+  or a saved chat. A new, empty project disappears from the list once you switch away from it
+  (nothing is lost, it had nothing in it). Typed project names are limited to letters, digits,
+  `-` and `_`.
 
 - **Chat history starts with this version.** Every finished answer is saved under "Past chats"
   (per project) and the open chat is kept in the address bar (`?chat=...`), so a refresh reopens

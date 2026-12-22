@@ -327,6 +327,27 @@ def chat_label(chat: dict, limit: int = 34) -> str:
     return title if len(title) <= limit else title[: limit - 1].rstrip() + "…"
 
 
+def clean_project_name(name: str, limit: int = 40) -> str:
+    """A typed project name made safe: letters, digits, - and _ only (spaces become -)."""
+    text = re.sub(r"\s+", "-", str(name or "").strip())
+    text = re.sub(r"[^A-Za-z0-9_-]", "", text).strip("-_")
+    return text[:limit]
+
+
+def project_label(project_id: str, info=None) -> str:
+    """Dropdown label: 'default_project · 5 PDFs · 3 chats' (or '· new, empty')."""
+    if not info or not (info.get("documents") or info.get("chats")):
+        return f"{project_id} · new, empty"
+    parts = [project_id]
+    n = info.get("documents", 0)
+    if n:
+        parts.append(f"{n} PDF{'s' if n != 1 else ''}")
+    c = info.get("chats", 0)
+    if c:
+        parts.append(f"{c} chat{'s' if c != 1 else ''}")
+    return " · ".join(parts)
+
+
 def unique_document_count(docs) -> int:
     """Distinct files: identical copies (same fingerprint) count once."""
     return len({d.get("content_hash") or d.get("filename") for d in docs})

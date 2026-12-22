@@ -9,7 +9,7 @@ from app.storage import models
 from app.storage.bm25_store import bm25_store
 from app.storage.index_rebuild import rebuild_project_indexes
 from app.api.routes import upload, documents, jobs, query
-from app.api.routes import contradictions, gaps, questions, insights, timeline, brief, chats
+from app.api.routes import contradictions, gaps, questions, insights, timeline, brief, chats, projects
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +114,7 @@ app.include_router(insights.router,       tags=["Insights"])
 app.include_router(timeline.router,       tags=["Timeline"])
 app.include_router(brief.router,          tags=["Brief"])
 app.include_router(chats.router,          tags=["Chat history"])
+app.include_router(projects.router,       tags=["Projects"])
 
 
 @app.get("/health", tags=["Health"])

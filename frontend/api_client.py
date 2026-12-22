@@ -102,6 +102,15 @@ class APIClient:
             return {"brief": "Could not reach the backend."}
         return _safe_json(resp, {"brief": ""}) if resp.ok else {"brief": ""}
 
+    # ── Projects ────────────────────────────────────────────────────────
+
+    def list_projects(self) -> list:
+        try:
+            resp = requests.get(f"{self.base_url}/projects", timeout=10)
+        except requests.RequestException:
+            return []
+        return _safe_json(resp, []) if resp.ok else []
+
     # ── Chat history ────────────────────────────────────────────────────
 
     def list_chats(self, project_id: str) -> list:
