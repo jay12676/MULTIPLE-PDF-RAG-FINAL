@@ -27,8 +27,8 @@ def _get_guide(doc_id: str) -> dict:
 # upload, so read them from the backend (short cache) instead of freezing the
 # first — usually empty — result in session_state.
 @st.cache_data(ttl=5, show_spinner=False)
-def _get_contradictions(project_id: str):
-    return api.get_contradictions(project_id)
+def _get_contradictions(project_id: str, scope=None):
+    return api.get_contradictions(project_id, list(scope) if scope else None)
 
 @st.cache_data(ttl=5, show_spinner=False)
 def _get_contra_status(project_id: str):
@@ -88,7 +88,8 @@ def _reset_project_state(project_id: str):
     st.session_state["scope_custom"] = False
     st.session_state.pop("chat_scope", None)
     for key in ("questions_cache", "questions_topic", "insights_cache",
-                "insights_topic", "timeline_events", "collection_brief"):
+                "insights_topic", "timeline_events", "collection_brief", "gaps_chosen",
+                "questions_scope", "insights_scope", "timeline_scope", "brief_scope"):
         st.session_state.pop(key, None)
     _get_docs.clear()
     _get_contradictions.clear()
@@ -362,6 +363,44 @@ if not st.session_state.get("chat_restored"):
             st.query_params.pop("chat", None)
 
 
+# ── Chosen PDFs ("Use these PDFs" picker above the tabs) ─────────────────────
+# Worked out before the sidebar, because the Collection Brief button there uses it too.
+_indexed_docs = [d for d in _get_docs(st.session_state["project_id"]) if d["status"] == "indexed"]
+_labels       = scope_labels(_indexed_docs)
+_valid_ids    = [d["doc_id"] for d in _indexed_docs]
+
+
+def _scope_doc_ids():
+    """The chosen PDFs to send with a request, or None when every PDF should be used."""
+    if len(_valid_ids) < 2 or not st.session_state["scope_custom"]:
+        return None
+    picked = [i for i in st.session_state.get("chat_scope", []) if i in _valid_ids]
+    return picked if 0 < len(picked) < len(_valid_ids) else None
+
+
+def _scope_key():
+    """Hashable form of the current choice (None = all PDFs), to tell results apart."""
+    ids = _scope_doc_ids()
+    return tuple(sorted(ids)) if ids else None
+
+
+def _scope_names():
+    return [_labels[i].replace(" · copy", "") for i in (_scope_doc_ids() or []) if i in _labels]
+
+
+def _scope_banner(what: str):
+    """One line on a tab saying it is limited to the chosen PDFs."""
+    names = _scope_names()
+    if names:
+        st.caption(f"📚 {what}: {', '.join(names)}")
+
+
+def _stale_note(stored_key):
+    """Results made for a different choice of PDFs must say so."""
+    if stored_key != _scope_key():
+        st.caption("⚠️ These results were made for a different choice of PDFs. Run again to update them.")
+
+
 # ── Sidebar ──────────────────────────────────────────────────────────────────
 @st.fragment(run_every=2)
 def _upload_progress():
@@ -606,9 +645,14 @@ with st.sidebar:
         st.markdown('<hr class="custom-divider">', unsafe_allow_html=True)
         if st.button("📋 Generate Collection Brief", use_container_width=True):
             with st.spinner("Generating briefing…"):
-                brief_data = api.generate_brief(st.session_state["project_id"])
+                brief_data = api.generate_brief(st.session_state["project_id"], _scope_doc_ids())
             st.session_state["collection_brief"] = brief_data.get("brief", "")
+            st.session_state["brief_scope"] = _scope_key()
         if st.session_state.get("collection_brief"):
+            if st.session_state.get("brief_scope") != _scope_key():
+                st.caption("⚠️ Made for a different choice of PDFs. Generate again to update.")
+            elif _scope_key():
+                st.caption("📚 Brief of the chosen PDFs only.")
             st.markdown(
                 f'<div style="background:#0D1A0D;border:1px solid #2D4A2D;border-left:4px solid #4ADE80;'
                 f'border-radius:8px;padding:12px 16px;margin-top:8px;">'
@@ -634,7 +678,7 @@ with st.sidebar:
         _sid = _chat["session_id"]
         _current = _sid == st.session_state["session_id"]
         _n = _chat.get("questions", 0)
-        col_open, col_del = st.columns([5, 1])
+        col_open, col_del = st.columns([4, 1])
         with col_open:
             if st.button(
                 ("▸ " if _current else "") + chat_label(_chat),
@@ -648,7 +692,8 @@ with st.sidebar:
                     _get_chats.clear()
                 st.rerun()
         with col_del:
-            if st.button("🗑", key=f"delchat_{_sid}", help="Delete this chat"):
+            if st.button("", icon=":material/delete:", key=f"delchat_{_sid}",
+                         help="Delete this chat", use_container_width=True):
                 api.delete_chat(_sid)
                 if _current:
                     _start_new_chat()
@@ -657,6 +702,30 @@ with st.sidebar:
 
 
 # ── Main area ────────────────────────────────────────────────────────────────
+
+def _scope_edited():
+    st.session_state["scope_custom"] = True
+
+
+if len(_valid_ids) >= 2:
+    if st.session_state["scope_custom"]:
+        st.session_state["chat_scope"] = [
+            i for i in st.session_state.get("chat_scope", []) if i in _valid_ids
+        ]
+    else:
+        st.session_state["chat_scope"] = list(_valid_ids)
+    st.multiselect(
+        "Use these PDFs",
+        options=_valid_ids,
+        format_func=lambda i: _labels.get(i, i),
+        key="chat_scope",
+        on_change=_scope_edited,
+        help="Chat, Contradictions, Knowledge Gaps, Smart Questions, Insights, Timeline and the "
+             "Collection Brief use only the ticked PDFs. All are used by default.",
+    )
+    if not st.session_state["chat_scope"]:
+        st.caption("Nothing picked, so every PDF will be used.")
+
 tab_chat, tab_docs, tab_contra, tab_gaps, tab_questions, tab_insights, tab_timeline = st.tabs([
     "💬  Chat",
     "📄  Documents",
@@ -680,39 +749,6 @@ with tab_chat:
     # ════════════════════════════════════════════════════════════════════════
     # MESSAGE AREA — scrollable container (messages grow upward from bottom)
     # ════════════════════════════════════════════════════════════════════════
-    # ── "Ask about" picker: limit the search to chosen documents ─────────────
-    _indexed_docs = [d for d in _get_docs(st.session_state["project_id"]) if d["status"] == "indexed"]
-    _labels       = scope_labels(_indexed_docs)
-    _valid_ids    = [d["doc_id"] for d in _indexed_docs]
-
-    def _scope_edited():
-        st.session_state["scope_custom"] = True
-
-    if len(_valid_ids) >= 2:
-        if st.session_state["scope_custom"]:
-            st.session_state["chat_scope"] = [
-                i for i in st.session_state.get("chat_scope", []) if i in _valid_ids
-            ]
-        else:
-            st.session_state["chat_scope"] = list(_valid_ids)
-        st.multiselect(
-            "Ask about",
-            options=_valid_ids,
-            format_func=lambda i: _labels.get(i, i),
-            key="chat_scope",
-            on_change=_scope_edited,
-            help="Pick the documents the answer should come from. All are used by default.",
-        )
-        if not st.session_state["chat_scope"]:
-            st.caption("Nothing picked, so every document will be searched.")
-
-    def _scope_doc_ids():
-        """Ids to send with a question, or None when every document should be searched."""
-        if len(_valid_ids) < 2 or not st.session_state["scope_custom"]:
-            return None
-        picked = [i for i in st.session_state.get("chat_scope", []) if i in _valid_ids]
-        return picked if 0 < len(picked) < len(_valid_ids) else None
-
     chat_box = None
     if not st.session_state["messages"]:
         st.markdown("""
@@ -1060,8 +1096,9 @@ with tab_contra:
             _get_contra_status.clear()
             st.rerun()
 
+    _scope_banner("Only contradictions between the chosen PDFs")
     contradictions = (
-        _get_contradictions(st.session_state["project_id"])
+        _get_contradictions(st.session_state["project_id"], _scope_key())
         if _unique_count >= 2 else []
     )
     contra_status = (
@@ -1089,6 +1126,14 @@ with tab_contra:
     if not contradictions:
         if _unique_count >= 2 and _notice:
             pass        # the warning above already says why the list is empty
+        elif _unique_count >= 2 and contra_status.get("scanned") and _scope_key():
+            st.markdown("""
+            <div class="empty-state">
+                <div class="empty-icon">✅</div>
+                <p style="color:#A0AEC0;">No contradictions between the chosen PDFs.<br>
+                (The scan compares every pair of PDFs; only the chosen ones are shown.)</p>
+            </div>
+            """, unsafe_allow_html=True)
         elif _unique_count >= 2 and contra_status.get("scanned"):
             st.markdown("""
             <div class="empty-state">
@@ -1168,16 +1213,36 @@ with tab_gaps:
             unsafe_allow_html=True,
         )
     else:
+        _scope_banner("Gaps in the chosen PDFs only")
+        if _scope_key():
+            # A run on chosen PDFs is kept here, not saved over the all-PDF results.
+            if st.button("🔍 Find gaps in the chosen PDFs", key="run_gaps_chosen"):
+                with st.spinner("Analysing the chosen PDFs… (15-30s)"):
+                    _items = api.run_gaps(st.session_state["project_id"], _scope_doc_ids())
+                st.session_state["gaps_chosen"] = {"key": _scope_key(), "items": _items}
+                st.rerun()
         # Results are written to the DB automatically after indexing — always read them fresh
-        if st.button("🔄 Re-analyse Gaps", use_container_width=False, key="run_gaps"):
+        elif st.button("🔄 Re-analyse Gaps", use_container_width=False, key="run_gaps"):
             with st.spinner("Re-analysing document coverage… (15-30s)"):
                 api.run_gaps(st.session_state["project_id"])
             _get_gaps.clear()
             st.rerun()
 
-    gaps = _get_gaps(st.session_state["project_id"]) if _gaps_indexed else []
+    if _scope_key():
+        _chosen = st.session_state.get("gaps_chosen") or {}
+        gaps = _chosen.get("items", []) if _chosen.get("key") == _scope_key() else []
+    else:
+        gaps = _get_gaps(st.session_state["project_id"]) if _gaps_indexed else []
 
-    if not gaps and _gaps_indexed:
+    if not gaps and _gaps_indexed and _scope_key():
+        st.markdown("""
+        <div class="empty-state">
+            <div class="empty-icon">🔍</div>
+            <p style="color:#A0AEC0;">No gaps for the chosen PDFs yet.<br>
+            Click "Find gaps in the chosen PDFs".</p>
+        </div>
+        """, unsafe_allow_html=True)
+    elif not gaps and _gaps_indexed:
         st.markdown("""
         <div class="empty-state">
             <div class="empty-icon">🔍</div>
@@ -1226,11 +1291,14 @@ with tab_questions:
             placeholder="e.g. climate change, World War II, financial risk, chapter 3…",
             key="q_topic_input",
         )
+        _scope_banner("Questions from the chosen PDFs only")
         if st.button("✨ Generate Smart Questions", use_container_width=False, key="run_questions"):
             with st.spinner(f"Generating questions{' about: ' + q_topic if q_topic else ''}… (15-30s)"):
-                questions = api.run_questions(st.session_state["project_id"], topic=q_topic)
+                questions = api.run_questions(st.session_state["project_id"], topic=q_topic,
+                                              doc_ids=_scope_doc_ids())
             st.session_state["questions_cache"] = questions
             st.session_state["questions_topic"] = q_topic
+            st.session_state["questions_scope"] = _scope_key()
             st.rerun()
 
     questions = st.session_state.get("questions_cache") or []
@@ -1244,6 +1312,8 @@ with tab_questions:
         </div>
         """, unsafe_allow_html=True)
     else:
+        if questions:
+            _stale_note(st.session_state.get("questions_scope"))
         topic_label = st.session_state.get("questions_topic", "")
         if topic_label:
             st.markdown(
@@ -1322,11 +1392,14 @@ with tab_insights:
             placeholder="e.g. economic impact, historical events, key findings, chapter 5…",
             key="i_topic_input",
         )
+        _scope_banner("Insights from the chosen PDFs only")
         if st.button("🔮 Mine Insights", use_container_width=False, key="run_insights"):
             with st.spinner(f"Analysing for hidden patterns{' about: ' + i_topic if i_topic else ''}… (15-30s)"):
-                insights = api.run_insights(st.session_state["project_id"], topic=i_topic)
+                insights = api.run_insights(st.session_state["project_id"], topic=i_topic,
+                                            doc_ids=_scope_doc_ids())
             st.session_state["insights_cache"] = insights
             st.session_state["insights_topic"] = i_topic
+            st.session_state["insights_scope"] = _scope_key()
             st.rerun()
 
     insights = st.session_state.get("insights_cache") or []
@@ -1340,6 +1413,7 @@ with tab_insights:
         </div>
         """, unsafe_allow_html=True)
     else:
+        _stale_note(st.session_state.get("insights_scope"))
         type_meta = {
             "pattern": ("🔄", "#6C63FF"),
             "trend":   ("📈", "#4ADE80"),
@@ -1376,15 +1450,19 @@ with tab_timeline:
         unsafe_allow_html=True,
     )
 
+    _scope_banner("Timeline of the chosen PDFs only")
     if st.button("📅 Build Timeline", use_container_width=False, key="run_timeline"):
         with st.spinner("Building timeline… (may take 20-40s for many documents)"):
-            timeline_events = api.get_timeline(st.session_state["project_id"])
+            timeline_events = api.get_timeline(st.session_state["project_id"], _scope_doc_ids())
             st.session_state["timeline_events"] = timeline_events
+            st.session_state["timeline_scope"] = _scope_key()
         if not timeline_events:
             st.warning(api.last_timeline_error or "No timeline events were produced.")
 
     # Display cached timeline if available
     timeline_events = st.session_state.get("timeline_events", [])
+    if timeline_events:
+        _stale_note(st.session_state.get("timeline_scope"))
 
     if not timeline_events:
         st.markdown("""

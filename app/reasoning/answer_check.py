@@ -46,6 +46,16 @@ _STOP = {
     "concentrates", "emphasizes", "short", "answer", "direct", "key", "points",
 }
 
+# Some models write citations as 【2】 or 【2†L4-L9】 instead of [2].
+_ODD_CITE = re.compile(r"【\s*(\d{1,2}(?:\s*[,，]\s*\d{1,2})*)[^】\n]{0,40}】")
+
+# Questions that are about how several documents relate; only these need every chosen PDF.
+_COMPARISON = re.compile(
+    r"\b(differ\w*|difference|compar\w*|contrast\w*|versus|vs\.?|both|between|each|all\s+(?:the\s+)?"
+    r"(?:pdfs|documents|files|papers|decks|ppts?)|similar\w*|in\s+common|agree|disagree)\b",
+    re.I,
+)
+
 MIN_WORDS = 4          # shorter pieces ("Key differences", "Aspect") are labels, not claims
 CITED_OVERLAP = 0.5    # share of a statement's words that must appear in its cited passages
 UNCITED_OVERLAP = 0.6  # stricter when the statement names no source
@@ -53,6 +63,15 @@ RERANK_BACKED = 0.0    # cross-encoder score above which a passage clearly backs
 
 
 # ── text helpers ────────────────────────────────────────────────────────────
+
+def normalize_citations(text: str) -> str:
+    """Rewrite 【2】 / 【2, 3】 / 【2†L4-L9】 as [2] / [2, 3] so they are recognised everywhere."""
+    return _ODD_CITE.sub(lambda m: "[" + re.sub(r"\s*[,，]\s*", ", ", m.group(1)) + "]", text or "")
+
+
+def is_comparison(question: str) -> bool:
+    return bool(_COMPARISON.search(question or ""))
+
 
 def _clean(text: str) -> str:
     text = _CITE.sub(" ", text)
@@ -160,12 +179,15 @@ def assess_answer(
     chunks: Sequence,
     search_match: float,
     chosen_groups: Optional[List[List[str]]] = None,
+    question: str = "",
 ) -> Tuple[float, Dict]:
     """
     Returns (confidence 0.05-0.99, details for the UI).
 
     chosen_groups: the documents the user picked, identical copies grouped together
                    (None or fewer than 2 groups: no choice to check).
+    question:      the user's question. Only a comparison ("difference", "both", "compare"...)
+                   has to draw on every chosen document; "What is X?" may use just one.
     """
     claims = split_claims(answer)
     backed = sum(1 for text, cited in claims if is_backed(text, cited, chunks))
@@ -181,7 +203,7 @@ def assess_answer(
         "search_match": round(search_match, 2),
     }
 
-    if chosen_groups and len(chosen_groups) >= 2:
+    if chosen_groups and len(chosen_groups) >= 2 and is_comparison(question):
         used = sum(1 for group in chosen_groups if cited_docs & set(group))
         detail["docs_chosen"] = len(chosen_groups)
         detail["docs_used"] = used

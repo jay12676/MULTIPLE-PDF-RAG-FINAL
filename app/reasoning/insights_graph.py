@@ -18,6 +18,7 @@ from langgraph.graph import StateGraph, END
 from app.config import settings
 from app.storage.db import SessionLocal
 from app.storage import models
+from app.retrieval.scope import scoped_documents
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,7 @@ _llm = ChatGroq(
 
 class InsightsState(TypedDict):
     project_id:     str
+    doc_ids:        List[str]    # chosen documents (empty = all); a chosen-only run is not saved
     topic:          str          # optional focus topic from the user (empty = all topics)
     evidence:       str          # assembled text from docs
     doc_map:        dict         # doc_id → filename
@@ -45,11 +47,7 @@ def collect_evidence(state: InsightsState) -> InsightsState:
     """Collect level-2 section chunks from all indexed documents."""
     db = SessionLocal()
     try:
-        docs = (
-            db.query(models.Document)
-            .filter_by(project_id=state["project_id"], status="indexed")
-            .all()
-        )
+        docs = scoped_documents(db, state["project_id"], state.get("doc_ids"))
         doc_map: dict = {}
         parts: List[str] = []
         for doc in docs:
@@ -131,7 +129,9 @@ Respond with only the JSON array, no markdown."""
 
 
 def save_insights(state: InsightsState) -> InsightsState:
-    """Persist insights to DB."""
+    """Persist insights to DB (not for a run on chosen PDFs only)."""
+    if state.get("doc_ids"):
+        return state
     db = SessionLocal()
     try:
         # Reverse map: filename → doc_id

@@ -21,6 +21,13 @@ def _error_detail(resp) -> str:
     return f"HTTP {resp.status_code}"
 
 
+def _with_docs(params: dict, doc_ids=None) -> dict:
+    """Add the chosen documents to query parameters (sent as repeated doc_ids=...)."""
+    if doc_ids:
+        params = {**params, "doc_ids": list(doc_ids)}
+    return params
+
+
 class APIClient:
     def __init__(self, base_url: str = BACKEND_URL):
         self.base_url = base_url
@@ -91,11 +98,11 @@ class APIClient:
             return {}
         return _safe_json(resp, {}) if resp.ok else {}
 
-    def generate_brief(self, project_id: str) -> dict:
+    def generate_brief(self, project_id: str, doc_ids=None) -> dict:
         try:
             resp = requests.post(
                 f"{self.base_url}/brief",
-                params={"project_id": project_id},
+                params=_with_docs({"project_id": project_id}, doc_ids),
                 timeout=60,
             )
         except requests.RequestException:
@@ -228,11 +235,11 @@ class APIClient:
             return []        # the tab then shows the stored results and the scan status
         return _safe_json(resp, []) if resp.ok else []
 
-    def get_contradictions(self, project_id: str) -> list:
+    def get_contradictions(self, project_id: str, doc_ids=None) -> list:
         try:
             resp = requests.get(
                 f"{self.base_url}/contradictions",
-                params={"project_id": project_id},
+                params=_with_docs({"project_id": project_id}, doc_ids),
                 timeout=20,
             )
         except requests.RequestException:
@@ -253,11 +260,11 @@ class APIClient:
             return quiet
         return _safe_json(resp, quiet) if resp.ok else quiet
 
-    def run_gaps(self, project_id: str) -> list:
+    def run_gaps(self, project_id: str, doc_ids=None) -> list:
         """Runs pipeline synchronously — returns results directly when done."""
         resp = requests.post(
             f"{self.base_url}/gaps/run",
-            params={"project_id": project_id},
+            params=_with_docs({"project_id": project_id}, doc_ids),
             timeout=300,
         )
         return _safe_json(resp, []) if resp.ok else []
@@ -269,11 +276,11 @@ class APIClient:
         )
         return _safe_json(resp, []) if resp.ok else []
 
-    def run_questions(self, project_id: str, topic: str = "") -> list:
+    def run_questions(self, project_id: str, topic: str = "", doc_ids=None) -> list:
         """Runs pipeline synchronously — returns results directly when done."""
         resp = requests.post(
             f"{self.base_url}/questions/run",
-            params={"project_id": project_id, "topic": topic},
+            params=_with_docs({"project_id": project_id, "topic": topic}, doc_ids),
             timeout=300,
         )
         return _safe_json(resp, []) if resp.ok else []
@@ -285,11 +292,11 @@ class APIClient:
         )
         return _safe_json(resp, []) if resp.ok else []
 
-    def run_insights(self, project_id: str, topic: str = "") -> list:
+    def run_insights(self, project_id: str, topic: str = "", doc_ids=None) -> list:
         """Runs pipeline synchronously — returns results directly when done."""
         resp = requests.post(
             f"{self.base_url}/insights/run",
-            params={"project_id": project_id, "topic": topic},
+            params=_with_docs({"project_id": project_id, "topic": topic}, doc_ids),
             timeout=300,
         )
         return _safe_json(resp, []) if resp.ok else []
@@ -301,10 +308,10 @@ class APIClient:
         )
         return _safe_json(resp, []) if resp.ok else []
 
-    def get_timeline(self, project_id: str) -> list:
+    def get_timeline(self, project_id: str, doc_ids=None) -> list:
         resp = requests.post(
             f"{self.base_url}/timeline",
-            params={"project_id": project_id},
+            params=_with_docs({"project_id": project_id}, doc_ids),
             timeout=120,
         )
         if not resp.ok:

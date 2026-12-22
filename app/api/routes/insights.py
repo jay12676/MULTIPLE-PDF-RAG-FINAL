@@ -3,8 +3,10 @@ POST /insights/run?project_id=...  — run pipeline and return results immediate
 GET  /insights?project_id=...      — return cached proactive insights
 """
 import logging
+from datetime import datetime
+from typing import Annotated, List, Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from app.storage.db import SessionLocal
 from app.storage import models
 from app.reasoning.insights_graph import insights_chain
@@ -14,11 +16,16 @@ logger = logging.getLogger(__name__)
 
 
 @router.post("/insights/run", tags=["Insights"])
-def run_insights(project_id: str, topic: str = ""):
-    """Run insight mining synchronously and return results immediately."""
+def run_insights(project_id: str, topic: str = "", doc_ids: Annotated[Optional[List[str]], Query()] = None):
+    """
+    Run insight mining synchronously and return results immediately.
+    With doc_ids: insights from those documents only, returned without being saved.
+    """
+    chosen = [d for d in (doc_ids or []) if d]
     try:
-        insights_chain.invoke({
+        state = insights_chain.invoke({
             "project_id": project_id,
+            "doc_ids":    chosen,
             "topic":      topic,
             "evidence":   "",
             "doc_map":    {},
@@ -26,6 +33,19 @@ def run_insights(project_id: str, topic: str = ""):
         })
     except Exception as e:
         logger.error(f"Insights pipeline error: {e}")
+        state = {"insights": [], "doc_map": {}}
+    if chosen:
+        now = datetime.utcnow().isoformat()
+        known = set((state.get("doc_map") or {}).values())
+        items = [{
+            "id":              f"chosen-{i}",
+            "insight_type":    it.get("insight_type", "pattern"),
+            "title":           it.get("title", ""),
+            "description":     it.get("description", ""),
+            "supporting_docs": [f for f in it.get("supporting_docs", []) if f in known],
+            "created_at":      now,
+        } for i, it in enumerate(state.get("insights") or [])]
+        return sorted(items, key=lambda x: x["insight_type"])
     return get_insights(project_id)
 
 

@@ -30,6 +30,7 @@ from app.reasoning.doc_sampling import sample_passages
 from app.reasoning.doc_year import detect_year
 from app.storage.db import SessionLocal
 from app.storage import models
+from app.retrieval.scope import scoped_documents
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,7 @@ _llm = ChatGroq(
 
 class TimelineState(TypedDict):
     project_id:      str
+    doc_ids:         List[str]    # chosen documents (empty = all)
     doc_texts:       List[dict]   # [{"filename", "year", "year_source", "year_evidence", "year_confidence", "passages"}]
     raw_events:      List[dict]   # extracted but unsorted
     timeline:        List[dict]   # final sorted timeline
@@ -90,12 +92,7 @@ def extract_dates_and_claims(state: TimelineState) -> TimelineState:
     """
     db = SessionLocal()
     try:
-        docs = (
-            db.query(models.Document)
-            .filter_by(project_id=state["project_id"], status="indexed")
-            .order_by(models.Document.upload_date)
-            .all()
-        )
+        docs = scoped_documents(db, state["project_id"], state.get("doc_ids"))
         doc_texts: List[dict] = []
         for doc in docs:
             rows = (

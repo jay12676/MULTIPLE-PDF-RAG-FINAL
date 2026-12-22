@@ -3,8 +3,10 @@ POST /gaps/run?project_id=...   — run pipeline and return results immediately 
 GET  /gaps?project_id=...       — return cached knowledge gaps
 """
 import logging
+from datetime import datetime
+from typing import Annotated, List, Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from app.storage.db import SessionLocal
 from app.storage import models
 from app.reasoning.gap_graph import gap_chain
@@ -14,16 +16,28 @@ logger = logging.getLogger(__name__)
 
 
 @router.post("/gaps/run", tags=["Knowledge Gaps"])
-def run_gaps(project_id: str):
-    """Run the gap pipeline synchronously and return results immediately."""
+def run_gaps(project_id: str, doc_ids: Annotated[Optional[List[str]], Query()] = None):
+    """
+    Run the gap pipeline synchronously and return results immediately.
+    With doc_ids: only those documents are analysed, and the result is returned without
+    replacing the project's saved gaps (those always cover every document).
+    """
+    chosen = [d for d in (doc_ids or []) if d]
     try:
-        gap_chain.invoke({
+        state = gap_chain.invoke({
             "project_id":    project_id,
+            "doc_ids":       chosen,
             "doc_summaries": [],
             "gaps":          [],
         })
     except Exception as e:
         logger.error(f"Gap pipeline error: {e}")
+        state = {"gaps": []}
+    if chosen:
+        now = datetime.utcnow().isoformat()
+        return [{"id": f"chosen-{i}", "topic": g.get("topic", "Unknown"),
+                 "description": g.get("description", ""), "created_at": now}
+                for i, g in enumerate(state.get("gaps") or [])]
     # Return fresh results after pipeline completes
     return get_gaps(project_id)
 

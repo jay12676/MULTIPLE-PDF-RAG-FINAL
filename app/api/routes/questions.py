@@ -3,8 +3,10 @@ POST /questions/run?project_id=...  — run pipeline and return results immediat
 GET  /questions?project_id=...      — return cached smart questions
 """
 import logging
+from datetime import datetime
+from typing import Annotated, List, Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from app.storage.db import SessionLocal
 from app.storage import models
 from app.reasoning.questions_graph import questions_chain
@@ -14,17 +16,28 @@ logger = logging.getLogger(__name__)
 
 
 @router.post("/questions/run", tags=["Smart Questions"])
-def run_questions(project_id: str, topic: str = ""):
-    """Run question generation synchronously and return results immediately."""
+def run_questions(project_id: str, topic: str = "", doc_ids: Annotated[Optional[List[str]], Query()] = None):
+    """
+    Run question generation synchronously and return results immediately.
+    With doc_ids: questions about those documents only, returned without being saved.
+    """
+    chosen = [d for d in (doc_ids or []) if d]
     try:
-        questions_chain.invoke({
+        state = questions_chain.invoke({
             "project_id": project_id,
+            "doc_ids":    chosen,
             "topic":      topic,
             "context":    "",
             "questions":  [],
         })
     except Exception as e:
         logger.error(f"Questions pipeline error: {e}")
+        state = {"questions": []}
+    if chosen:
+        items = [{"id": f"chosen-{i}", "question": q.get("question", ""),
+                  "category": q.get("category", "factual")}
+                 for i, q in enumerate(state.get("questions") or []) if q.get("question")]
+        return sorted(items, key=lambda q: q["category"])
     return get_questions(project_id)
 
 

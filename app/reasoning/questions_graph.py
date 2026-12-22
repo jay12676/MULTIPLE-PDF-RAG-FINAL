@@ -18,6 +18,7 @@ from langgraph.graph import StateGraph, END
 from app.config import settings
 from app.storage.db import SessionLocal
 from app.storage import models
+from app.retrieval.scope import scoped_documents
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,7 @@ _llm = ChatGroq(
 
 class QuestionsState(TypedDict):
     project_id: str
+    doc_ids:    List[str]    # chosen documents (empty = all); a chosen-only run is not saved
     topic:      str          # optional focus topic from the user (empty = all topics)
     context:    str          # assembled snippet of document content
     questions:  List[dict]
@@ -45,11 +47,7 @@ def load_context(state: QuestionsState) -> QuestionsState:
     db = SessionLocal()
     try:
         # One level-2 section chunk per document (gives topics without full detail)
-        docs = (
-            db.query(models.Document)
-            .filter_by(project_id=state["project_id"], status="indexed")
-            .all()
-        )
+        docs = scoped_documents(db, state["project_id"], state.get("doc_ids"))
         snippets: List[str] = []
         for doc in docs:
             chunks = (
@@ -131,7 +129,9 @@ Respond with only the JSON array, no markdown, no explanation."""
 
 
 def save_questions(state: QuestionsState) -> QuestionsState:
-    """Persist generated questions to DB."""
+    """Persist generated questions to DB (not for a run on chosen PDFs only)."""
+    if state.get("doc_ids"):
+        return state
     db = SessionLocal()
     try:
         db.query(models.SmartQuestion).filter_by(

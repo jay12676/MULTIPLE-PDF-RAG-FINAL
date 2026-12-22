@@ -904,11 +904,12 @@ DocuMind/
 │       └── tasks.py                  # ingest_pdf + gaps / contradictions / source guide
 │
 ├── tests/
+│   ├── test_scoped_features.py       # 8 tests: "Use these PDFs" in contradictions, gaps, questions, insights, timeline, brief
 │   ├── test_projects.py              # 2 tests: the project list (counts, newest first)
 │   ├── test_chat_history.py          # 12 tests: saving, reopening, continuing and deleting chats
-│   ├── test_answer_check.py          # 18 tests: confidence = how well the PDFs back the answer
+│   ├── test_answer_check.py          # 23 tests: confidence = how well the PDFs back the answer
 │   ├── test_doc_scope.py             # 24 tests: ask-about-chosen-documents + duplicate uploads
-│   ├── test_scope_frontend.py        # 12 tests: duplicate notice, picker labels, confidence line, chat and project labels, requests
+│   ├── test_scope_frontend.py        # 14 tests: duplicate notice, picker labels, confidence line, chat and project labels, citation style, requests
 │   ├── test_index_reliability.py     # 16 tests: index consistency + keyword tokenizer
 │   ├── test_answer_format.py         # 40 tests: how answers are rendered in the chat (lists, tables, maths)
 │   ├── test_doc_year.py              # 17 tests: how a document's year is detected
@@ -943,7 +944,7 @@ DocuMind/
 | POST | `/query` | Ask a question (streaming SSE). Optional `doc_ids` limits the search to those documents |
 | GET | `/documents` | List indexed PDFs in a project |
 | DELETE | `/documents/{doc_id}` | Remove a PDF (fast: no re-embedding) |
-| GET | `/contradictions` | Get detected contradictions (results of deleted documents are never shown) |
+| GET | `/contradictions` | Get detected contradictions (results of deleted documents are never shown). Optional `doc_ids`: only pairs among those documents |
 | GET | `/contradictions/status` | What the last scan managed to do: how many comparisons ran, how many failed, and why |
 | GET | `/gaps` | Get knowledge gaps |
 | GET | `/questions` | Get smart questions for doc set |
@@ -1203,6 +1204,7 @@ docker compose exec -T backend python -W ignore - < tests/test_streaming.py
 docker compose exec -T backend python -W ignore - < tests/test_session_memory.py
 docker compose exec -T backend python -W ignore - < tests/test_chat_history.py
 docker compose exec -T backend python -W ignore - < tests/test_projects.py
+docker compose exec -T backend python -W ignore - < tests/test_scoped_features.py
 docker compose exec -T backend python -W ignore - < tests/test_followup.py
 docker compose exec -T backend python -W ignore - < tests/test_contradiction_reliability.py
 docker compose exec -T backend python -W ignore - < tests/test_doc_scope.py
@@ -1210,7 +1212,7 @@ docker compose exec -T backend python -W ignore - < tests/test_answer_check.py
 ```
 
 The answer renderer (40 tests), the stream reader (6), the year detector (17), the
-timeline sampler (13) and the picker/duplicate/confidence/chat/project helpers (12) need nothing but Python, so run them from the project folder:
+timeline sampler (13) and the picker/duplicate/confidence/chat/project helpers (14) need nothing but Python, so run them from the project folder:
 
 ```bash
 python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year tests.test_doc_sampling tests.test_scope_frontend -v
@@ -1234,9 +1236,15 @@ python -m unittest tests.test_answer_format tests.test_stream_client tests.test_
   were uploaded before this feature are fingerprinted at startup, but are not removed: delete the
   extra one with the 🗑 button. Identical copies are never compared with each other for
   contradictions.
-- **"Ask about" is a filter, not a hint.** With documents ticked, retrieval only looks inside
-  them, so a question they cannot answer gets a weak answer instead of one from another file.
-  Untick everything (or tick all) to search the whole project again.
+- **"Use these PDFs" is a filter, not a hint.** The picker above the tabs applies to the Chat,
+  Contradictions, Knowledge Gaps, Smart Questions, Insights, Timeline and the Collection Brief.
+  With PDFs ticked, a question they cannot answer gets a weak answer instead of one from another
+  file. Untick everything (or tick all) to use the whole project again. The contradiction scan
+  always compares every pair of PDFs; the tab then shows only the pairs among the chosen ones.
+  Gaps, questions and insights made for chosen PDFs are shown but not saved, so the project's
+  saved all-PDF results stay as they were.
+- **The chosen-PDFs part of the confidence applies to comparison questions only** ("difference",
+  "compare", "both", "vs"...). "What is X?" may rightly be answered from one PDF.
 
 - **Words split by a PDF line break stay split.** A word hyphenated across two lines
   ("con- troversy") is indexed as two fragments, so a search for the whole word misses it.

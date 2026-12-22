@@ -151,6 +151,7 @@ def _stream_live(req: QueryRequest, state: dict):
         # Citations, exact quotes and follow-ups need the finished answer.
         yield _sse({"type": "status", "stage": "sources"})
         state = formatter_node({**state, "final_answer": answer})
+        answer = state.get("final_answer") or answer        # citations normalised to [n]
 
         yield _sse({
             "type":                "metadata",

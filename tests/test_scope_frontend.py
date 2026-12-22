@@ -105,5 +105,27 @@ class ProjectHelperTests(unittest.TestCase):
             self.assertEqual(api.list_projects(), [])
 
 
+
+class CitationStyleTests(unittest.TestCase):
+    def test_full_width_citations_render_like_normal_ones(self):
+        from formatting import format_answer, trim_partial
+        out = format_answer("Pearl says so 【2】 and 【3†L1-L4】.")
+        self.assertEqual(out.count("<sup"), 2)
+        self.assertNotIn("【", out)
+        self.assertEqual(trim_partial("text 【2†L"), "text ")
+
+    def test_feature_calls_send_the_choice(self):
+        api = api_client.APIClient()
+        ok = mock.Mock(ok=True, json=lambda: [])
+        with mock.patch.object(api_client.requests, "post", return_value=ok) as post:
+            api.run_gaps("p", ["a", "b"])
+            self.assertEqual(post.call_args.kwargs["params"]["doc_ids"], ["a", "b"])
+            api.run_gaps("p")
+            self.assertNotIn("doc_ids", post.call_args.kwargs["params"])
+        with mock.patch.object(api_client.requests, "get", return_value=ok) as get:
+            api.get_contradictions("p", ["a"])
+            self.assertEqual(get.call_args.kwargs["params"]["doc_ids"], ["a"])
+
+
 if __name__ == "__main__":
     unittest.main()

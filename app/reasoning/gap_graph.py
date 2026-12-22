@@ -18,6 +18,7 @@ from langgraph.graph import StateGraph, END
 from app.config import settings
 from app.storage.db import SessionLocal
 from app.storage import models
+from app.retrieval.scope import scoped_documents
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,7 @@ _llm = ChatGroq(
 
 class GapState(TypedDict):
     project_id: str
+    doc_ids:       List[str]    # chosen documents (empty = all); a chosen-only run is not saved
     doc_summaries: List[dict]   # [{"filename": str, "summary": str}]
     gaps:          List[dict]
 
@@ -43,11 +45,7 @@ def summarise_docs(state: GapState) -> GapState:
     """Collect level-1 document summary chunks (or first few level-3 chunks)."""
     db = SessionLocal()
     try:
-        docs = (
-            db.query(models.Document)
-            .filter_by(project_id=state["project_id"], status="indexed")
-            .all()
-        )
+        docs = scoped_documents(db, state["project_id"], state.get("doc_ids"))
         summaries: List[dict] = []
         for doc in docs:
             # Level-1 is the document-level summary
@@ -119,7 +117,9 @@ Respond with only the JSON array, no markdown."""
 
 
 def save_gaps(state: GapState) -> GapState:
-    """Persist gaps to DB."""
+    """Persist gaps to DB (only for all documents: a run on chosen PDFs is returned, not saved)."""
+    if state.get("doc_ids"):
+        return state
     db = SessionLocal()
     try:
         db.query(models.KnowledgeGap).filter_by(

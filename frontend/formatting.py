@@ -149,10 +149,19 @@ def _table_html(rows: list) -> str:
     return "".join(parts)
 
 
+# Some models cite as 【2】 or 【2†L4-L9】; show those like [2].
+_ODD_CITE = re.compile(r"【\s*(\d{1,2}(?:\s*[,，]\s*\d{1,2})*)[^】\n]{0,40}】")
+
+
+def normalize_citations(text: str) -> str:
+    return _ODD_CITE.sub(lambda m: "[" + re.sub(r"\s*[,，]\s*", ", ", m.group(1)) + "]", text or "")
+
+
 def format_answer(text: str) -> str:
     """Escaped, lightly-formatted HTML for one answer. Never raises on odd input."""
     if not text:
         return ""
+    text = normalize_citations(str(text))
 
     out = html.escape(str(text), quote=True).strip()
 
@@ -259,6 +268,7 @@ def trim_partial(text: str) -> str:
         if i != -1 and text.find(closer, i) == -1:
             text = text[:i]
     text = re.sub(r"\[[\d,\s]*$", "", text)
+    text = re.sub(r"【[^】\n]*$", "", text)          # an unfinished 【2† citation
     return text.rstrip("\\")
 
 

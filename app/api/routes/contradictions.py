@@ -4,9 +4,12 @@ GET  /contradictions?project_id=...      — return cached contradictions
 """
 import logging
 
-from fastapi import APIRouter
+from typing import Annotated, List, Optional
+
+from fastapi import APIRouter, Query
 from app.storage.db import SessionLocal
 from app.storage import models
+from app.retrieval.scope import with_copies
 from app.reasoning.contradiction_graph import contradiction_chain
 
 router = APIRouter()
@@ -25,14 +28,18 @@ def run_contradictions(project_id: str):
         })
     except Exception as e:
         logger.error(f"Contradiction pipeline error: {e}")
-    return get_contradictions(project_id)
+    return get_contradictions(project_id, None)
 
 
 @router.get("/contradictions", tags=["Contradictions"])
-def get_contradictions(project_id: str):
-    """Return all stored contradictions for a project."""
+def get_contradictions(project_id: str, doc_ids: Annotated[Optional[List[str]], Query()] = None):
+    """
+    Return the stored contradictions for a project. With doc_ids, only those between two
+    of the chosen documents (the scan itself always compares every pair of documents).
+    """
     db = SessionLocal()
     try:
+        chosen = with_copies(db, project_id, doc_ids) if doc_ids else None
         rows = (
             db.query(models.Contradiction)
             .filter_by(project_id=project_id)
@@ -47,6 +54,8 @@ def get_contradictions(project_id: str):
             if doc1 is None or doc2 is None:
                 # A document was deleted after this was found (older versions left these behind).
                 stale.append(r)
+                continue
+            if chosen is not None and not (r.doc_id_1 in chosen and r.doc_id_2 in chosen):
                 continue
             result.append({
                 "id":          r.id,

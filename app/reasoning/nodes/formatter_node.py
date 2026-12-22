@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from langchain_groq import ChatGroq
 
 from app.config import settings
-from app.reasoning.answer_check import assess_answer
+from app.reasoning.answer_check import assess_answer, normalize_citations
 from app.reasoning.state import QAState
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,7 @@ def formatter_node(state: QAState) -> QAState:
     slowest single call rather than the sum of all calls.
     """
     chunks = state["retrieved_chunks"]
-    answer = state["final_answer"]
+    answer = normalize_citations(state["final_answer"])
 
     # Collect only chunks that are actually cited in the answer
     to_cite = []
@@ -99,7 +99,8 @@ def formatter_node(state: QAState) -> QAState:
     from app.reasoning.nodes.reasoning_node import compute_confidence
     try:
         confidence, detail = assess_answer(
-            answer, chunks, compute_confidence(chunks), state.get("scope_groups") or None
+            answer, chunks, compute_confidence(chunks), state.get("scope_groups") or None,
+            question=f'{state.get("user_query", "")} {state.get("standalone_query", "")}',
         )
     except Exception as e:
         logger.warning(f"Answer check failed, using the search match only: {e}")
@@ -107,6 +108,7 @@ def formatter_node(state: QAState) -> QAState:
 
     return {
         **state,
+        "final_answer":        answer,
         "citations":           citations,
         "follow_up_questions": follow_ups,
         "confidence":          confidence,

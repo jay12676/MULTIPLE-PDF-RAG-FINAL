@@ -23,6 +23,43 @@ class Scope:
     groups:    List[List[str]] = field(default_factory=list)
 
 
+def scoped_documents(db, project_id: str, doc_ids: Optional[List[str]] = None) -> list:
+    """
+    The indexed documents a feature should read, oldest first: only the chosen ones when
+    `doc_ids` is given (the "Use these PDFs" picker), every one otherwise. A file uploaded
+    twice is read once (the later identical copy is skipped).
+    """
+    q = db.query(models.Document).filter(
+        models.Document.project_id == project_id,
+        models.Document.status == "indexed",
+    )
+    wanted = [d for d in (doc_ids or []) if d]
+    if wanted:
+        q = q.filter(models.Document.doc_id.in_(wanted))
+    out, seen = [], set()
+    for doc in q.order_by(models.Document.upload_date).all():
+        key = doc.content_hash or doc.doc_id
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(doc)
+    return out
+
+
+def with_copies(db, project_id: str, doc_ids: List[str]) -> Set[str]:
+    """The chosen documents plus any identical copies of them (results may name either)."""
+    chosen = (db.query(models.Document)
+              .filter(models.Document.project_id == project_id,
+                      models.Document.doc_id.in_([d for d in doc_ids if d])).all())
+    ids = {d.doc_id for d in chosen}
+    hashes = {d.content_hash for d in chosen if d.content_hash}
+    if hashes:
+        ids |= {i for (i,) in db.query(models.Document.doc_id).filter(
+            models.Document.project_id == project_id,
+            models.Document.content_hash.in_(hashes))}
+    return ids
+
+
 def resolve_scope(project_id: str, doc_ids: Optional[List[str]]) -> Optional[Scope]:
     """
     None  -> no restriction (nothing chosen: search every document).

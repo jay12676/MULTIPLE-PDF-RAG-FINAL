@@ -4,12 +4,15 @@ POST /brief?project_id=...  — generate a 3-sentence collection briefing
 import json
 import logging
 
-from fastapi import APIRouter
+from typing import Annotated, List, Optional
+
+from fastapi import APIRouter, Query
 from langchain_groq import ChatGroq
 
 from app.config import settings
 from app.storage.db import SessionLocal
 from app.storage import models
+from app.retrieval.scope import scoped_documents
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -23,18 +26,14 @@ _llm = ChatGroq(
 
 
 @router.post("/brief", tags=["Brief"])
-def generate_brief(project_id: str):
+def generate_brief(project_id: str, doc_ids: Annotated[Optional[List[str]], Query()] = None):
     """
-    Generates a 3-sentence briefing about the whole document collection
-    using the per-document source guides as input.
+    Generates a 3-sentence briefing about the document collection (only the chosen
+    documents when doc_ids is given) using the per-document source guides as input.
     """
     db = SessionLocal()
     try:
-        docs = (
-            db.query(models.Document)
-            .filter_by(project_id=project_id, status="indexed")
-            .all()
-        )
+        docs = scoped_documents(db, project_id, doc_ids)
         if not docs:
             return {"brief": "No indexed documents found in this project."}
 

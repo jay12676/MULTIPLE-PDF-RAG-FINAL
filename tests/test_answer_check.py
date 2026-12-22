@@ -83,7 +83,7 @@ class ScoreTests(unittest.TestCase):
     def test_well_backed_answer_scores_high_even_with_poor_search_match(self):
         with _no_rerank():
             conf, d = ac.assess_answer(self.GOOD, CHUNKS, search_match=0.05,
-                                       chosen_groups=[["d1"], ["d2"]])
+                                       chosen_groups=[["d1"], ["d2"]], question="What is the difference between both PDFs?")
         self.assertEqual((d["claims"], d["backed"], d["docs_used"], d["docs_chosen"]), (2, 2, 2, 2))
         self.assertGreaterEqual(conf, 0.8)          # was 5% with the old score
 
@@ -98,14 +98,14 @@ class ScoreTests(unittest.TestCase):
     def test_only_one_of_two_chosen_documents_used(self):
         one = "XGBoost reached an F1 score of 0.71 on the unseen test period [1]."
         with _no_rerank():
-            both, _ = ac.assess_answer(self.GOOD, CHUNKS, 0.5, [["d1"], ["d2"]])
-            single, d = ac.assess_answer(one, CHUNKS, 0.5, [["d1"], ["d2"]])
+            both, _ = ac.assess_answer(self.GOOD, CHUNKS, 0.5, [["d1"], ["d2"]], question="What is the difference between both PDFs?")
+            single, d = ac.assess_answer(one, CHUNKS, 0.5, [["d1"], ["d2"]], question="What is the difference between both PDFs?")
         self.assertEqual(d["docs_used"], 1)
         self.assertLess(single, both)
 
     def test_identical_copies_count_as_one_document(self):
         with _no_rerank():
-            conf, d = ac.assess_answer(self.GOOD, CHUNKS, 0.5, [["d1", "d1copy"], ["d2"]])
+            conf, d = ac.assess_answer(self.GOOD, CHUNKS, 0.5, [["d1", "d1copy"], ["d2"]], question="What is the difference between both PDFs?")
         self.assertEqual((d["docs_used"], d["docs_chosen"]), (2, 2))
 
     def test_no_choice_means_no_document_check(self):
@@ -119,11 +119,56 @@ class ScoreTests(unittest.TestCase):
 
     def test_bounds(self):
         with _no_rerank():
-            conf, _ = ac.assess_answer(self.GOOD, CHUNKS, 1.0, [["d1"], ["d2"]])
+            conf, _ = ac.assess_answer(self.GOOD, CHUNKS, 1.0, [["d1"], ["d2"]], question="What is the difference between both PDFs?")
         self.assertLessEqual(conf, 0.99)
 
 
+class CitationStyleTests(unittest.TestCase):
+    def test_full_width_citations_are_normalised(self):
+        self.assertEqual(ac.normalize_citations("Pearl says so 【2】 and more 【3, 4】."),
+                         "Pearl says so [2] and more [3, 4].")
+        self.assertEqual(ac.normalize_citations("x 【2†L4-L9】"), "x [2]")
+        self.assertEqual(ac.normalize_citations("plain [1] text"), "plain [1] text")
+
+    def test_full_width_citations_count_for_confidence(self):
+        with _no_rerank():
+            _, d = ac.assess_answer(
+                ac.normalize_citations("XGBoost reached an F1 score of 0.71 on the unseen test period 【1】."),
+                CHUNKS, 0.5)
+        self.assertEqual(d["backed"], 1)
+
+
+class ComparisonOnlyTests(unittest.TestCase):
+    def test_detects_comparison_questions(self):
+        for q in ("What is the difference in both the PPT?", "Compare the two papers",
+                  "How do A and B differ?", "XGBoost vs TGN", "What do all the documents agree on?"):
+            self.assertTrue(ac.is_comparison(q), q)
+        for q in ("What is LPCMCI?", "What does Judea Pearl say about causality?", ""):
+            self.assertFalse(ac.is_comparison(q), q)
+
+    def test_single_topic_question_is_not_penalised_for_unused_pdfs(self):
+        one = "XGBoost reached an F1 score of 0.71 on the unseen test period [1]."
+        with _no_rerank():
+            plain, d = ac.assess_answer(one, CHUNKS, 0.5, [["d1"], ["d2"]], question="What is XGBoost's F1?")
+            compared, d2 = ac.assess_answer(one, CHUNKS, 0.5, [["d1"], ["d2"]], question="Compare both decks")
+        self.assertNotIn("docs_chosen", d)
+        self.assertEqual(d2["docs_used"], 1)
+        self.assertGreater(plain, compared)
+
+
 class FormatterTests(unittest.TestCase):
+    def test_formatter_returns_normalised_answer(self):
+        from app.reasoning.nodes import formatter_node as fn
+        chunks = [SimpleNamespace(chunk_id="c1", doc_id="d1", title="t", filename="f.pdf", page_number=1,
+                                  section="main", text=FRAUD.text, score=-8.0)]
+        state = {"retrieved_chunks": chunks, "user_query": "q", "scope_groups": [],
+                 "final_answer": "XGBoost reached an F1 score of 0.71 on the unseen test period 【1】."}
+        with mock.patch.object(fn, "_generate_follow_ups", return_value=[]), \
+             mock.patch.object(fn, "_extract_exact_quote", return_value="q"), _no_rerank():
+            out = fn.formatter_node(state)
+        self.assertIn("[1]", out["final_answer"])
+        self.assertEqual(len(out["citations"]), 1)          # the 【1】 citation now produces a source
+
     def test_formatter_sets_confidence_and_detail(self):
         from app.reasoning.nodes import formatter_node as fn
         chunks = [SimpleNamespace(chunk_id="c1", doc_id="d1", title="t", filename="f.pdf", page_number=1,
