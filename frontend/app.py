@@ -6,7 +6,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from api_client import api
-from formatting import (confidence_note, duplicate_notice, format_answer, scan_notice,
+from formatting import (chat_label, confidence_note, duplicate_notice, format_answer, scan_notice,
                         scan_summary, scope_caption, scope_labels, short_name, trim_partial,
                         unique_document_count)
 
@@ -38,6 +38,36 @@ def _get_contra_status(project_id: str):
 def _get_gaps(project_id: str):
     return api.get_gaps(project_id)
 
+@st.cache_data(ttl=30, show_spinner=False)
+def _get_chats(project_id: str):
+    return api.list_chats(project_id)
+
+
+def _remember_chat():
+    """Put the open chat in the address bar, so a refresh reopens it."""
+    if st.session_state.get("messages"):
+        st.query_params["chat"] = st.session_state["session_id"]
+    _get_chats.clear()
+
+
+def _open_chat(chat: dict) -> bool:
+    """Show a saved chat and continue it (same session id, so follow-ups keep their context)."""
+    if not chat or not chat.get("messages"):
+        return False
+    if chat.get("project_id") and chat["project_id"] != st.session_state.get("project_id"):
+        _reset_project_state(chat["project_id"])
+    st.session_state["session_id"] = chat["session_id"]
+    st.session_state["messages"] = chat["messages"]
+    st.session_state["pending_input"] = ""
+    st.query_params["chat"] = chat["session_id"]
+    return True
+
+
+def _start_new_chat():
+    st.session_state["messages"] = []
+    st.session_state["session_id"] = str(uuid.uuid4())
+    st.query_params.pop("chat", None)
+
 
 def esc(value) -> str:
     """HTML-escape any text before it is placed inside unsafe_allow_html markup."""
@@ -59,6 +89,8 @@ def _reset_project_state(project_id: str):
     _get_contradictions.clear()
     _get_contra_status.clear()
     _get_gaps.clear()
+    _get_chats.clear()
+    st.query_params.pop("chat", None)
 
 # ── Page config ─────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -315,6 +347,14 @@ def _init_state():
 
 _init_state()
 
+# A refresh starts a new browser session: reopen the chat named in the address bar.
+if not st.session_state.get("chat_restored"):
+    st.session_state["chat_restored"] = True
+    _wanted = st.query_params.get("chat")
+    if _wanted and not st.session_state["messages"]:
+        if not _open_chat(api.get_chat(_wanted)):
+            st.query_params.pop("chat", None)
+
 
 # ── Sidebar ──────────────────────────────────────────────────────────────────
 @st.fragment(run_every=2)
@@ -548,9 +588,38 @@ with st.sidebar:
 
     # ── New chat button ──────────────────────────────────────────────────────
     if st.button("💬 New Chat", use_container_width=True):
-        st.session_state["messages"]   = []
-        st.session_state["session_id"] = str(uuid.uuid4())
+        _start_new_chat()
         st.rerun()
+
+    # ── Past chats ───────────────────────────────────────────────────────────
+    st.markdown('<div class="section-label">🕘 Past chats</div>', unsafe_allow_html=True)
+    _chats = _get_chats(st.session_state["project_id"])
+    if not _chats:
+        st.caption("No saved chats yet. Your questions are saved here automatically.")
+    for _chat in _chats[:20]:
+        _sid = _chat["session_id"]
+        _current = _sid == st.session_state["session_id"]
+        _n = _chat.get("questions", 0)
+        col_open, col_del = st.columns([5, 1])
+        with col_open:
+            if st.button(
+                ("▸ " if _current else "") + chat_label(_chat),
+                key=f"chat_{_sid}",
+                use_container_width=True,
+                disabled=_current,
+                help=f'{_chat.get("title", "")}\n\n{_n} question{"s" if _n != 1 else ""}',
+            ):
+                if not _open_chat(api.get_chat(_sid)):
+                    st.error("That chat could not be opened.")
+                    _get_chats.clear()
+                st.rerun()
+        with col_del:
+            if st.button("🗑", key=f"delchat_{_sid}", help="Delete this chat"):
+                api.delete_chat(_sid)
+                if _current:
+                    _start_new_chat()
+                _get_chats.clear()
+                st.rerun()
 
 
 # ── Main area ────────────────────────────────────────────────────────────────
@@ -623,7 +692,8 @@ with tab_chat:
         </div>
         """, unsafe_allow_html=True)
     else:
-        chat_box = st.container(height=555, border=False)
+        # short enough that the picker, the messages and the input box fit on one screen
+        chat_box = st.container(height=470, border=False)
         with chat_box:
             for idx, msg in enumerate(st.session_state["messages"]):
 
@@ -721,24 +791,34 @@ with tab_chat:
 
                     st.markdown('<hr class="custom-divider">', unsafe_allow_html=True)
 
-        # ── Auto-scroll the chat container to the bottom ──────────────────────
+            # marker: the auto-scroll below finds the chat box through it
+            st.markdown('<div class="chat-end-marker"></div>', unsafe_allow_html=True)
+
+        # ── Auto-scroll the chat container (never the page) to the bottom ─────
         components.html("""
         <script>
         (function() {
             function scrollChat() {
                 try {
                     var doc = window.parent.document;
-                    // Target the scrollable div with most content (the chat container)
-                    var divs = doc.querySelectorAll('div[data-testid="stVerticalBlockBorderWrapper"] div, div');
-                    var best = null, bestH = 0;
-                    for (var i = 0; i < divs.length; i++) {
-                        var el = divs[i];
-                        var oy = window.parent.getComputedStyle(el).overflowY;
-                        if ((oy === 'scroll' || oy === 'auto') && el.scrollHeight > el.clientHeight + 20) {
-                            if (el.scrollHeight > bestH) { bestH = el.scrollHeight; best = el; }
+                    var win = window.parent;
+                    var marker = doc.querySelector('.chat-end-marker');
+                    if (!marker) return;
+                    // Walk up from the last message to the nearest scrollable box: that is the
+                    // chat box. Stop at the page itself, so the page (tabs, "Ask about" picker)
+                    // never scrolls away.
+                    var el = marker.parentElement;
+                    while (el && el !== doc.body) {
+                        var tid = el.getAttribute && el.getAttribute('data-testid');
+                        if (tid === 'stMain' || tid === 'stAppViewContainer' || tid === 'stTabs'
+                            || el.tagName === 'SECTION' || el.tagName === 'MAIN') return;
+                        var oy = win.getComputedStyle(el).overflowY;
+                        if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 5) {
+                            el.scrollTop = el.scrollHeight;
+                            return;
                         }
+                        el = el.parentElement;
                     }
-                    if (best) best.scrollTop = best.scrollHeight;
                 } catch(e) {}
             }
             scrollChat();
@@ -838,6 +918,7 @@ with tab_chat:
             "meta":    metadata,
             "scope":   [_labels[i].replace(" · copy", "") for i in (_chat_doc_ids or []) if i in _labels],
         })
+        _remember_chat()
         st.rerun()
 
 
@@ -1171,6 +1252,7 @@ with tab_questions:
                             "content": full_answer,
                             "meta": metadata,
                         })
+                    _remember_chat()
                     st.toast("Answer ready! Click the 💬 Chat tab.", icon="✅")
                     st.rerun()
 

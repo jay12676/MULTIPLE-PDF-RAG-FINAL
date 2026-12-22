@@ -9,7 +9,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.config import settings
-from app.memory.session_manager import session_manager
+from app.memory import chat_store
+from app.memory.session_manager import MAX_MESSAGES, session_manager
 from app.reasoning.nodes.formatter_node import formatter_node
 from app.reasoning.nodes.reasoning_node import stream_answer
 from app.reasoning.qa_graph import prepare_chain, qa_chain
@@ -53,8 +54,15 @@ def query(req: QueryRequest):
       response = requests.post(..., stream=True)
       for line in response.iter_lines(): ...
     """
-    # 1. Load conversation history from Redis
+    # 1. Load conversation history: Redis keeps the last turns for an hour; a reopened
+    #    older chat (or one continued after a restart) falls back to the saved copy.
     history = session_manager.get_history(req.session_id)
+    try:
+        saved = chat_store.recent_history(req.session_id, MAX_MESSAGES)
+        if len(saved) > len(history):
+            history = saved
+    except Exception as e:
+        logger.warning(f"Could not read saved chat history: {e}")
 
     # 2. Build initial LangGraph state
     initial_state = {
@@ -93,8 +101,9 @@ def query(req: QueryRequest):
         logger.error(f"Query pipeline failed: {e}", exc_info=True)
         return {"answer": _error_message(e), "citations": [], "confidence": 0.0, "follow_up_questions": []}
 
-    # 4. Save turn to session memory, then the audit log
+    # 4. Save turn to session memory, the chat history, then the audit log
     session_manager.add_turn(req.session_id, req.question, result["final_answer"])
+    _save_chat(req, result)
     _save_audit(req, result)
 
     return {
@@ -163,6 +172,7 @@ def _stream_live(req: QueryRequest, state: dict):
     # Only a fully finished answer is remembered and audited.
     state["final_answer"] = answer
     session_manager.add_turn(req.session_id, req.question, answer)
+    _save_chat(req, state)
     _save_audit(req, state)
 
 
@@ -183,6 +193,28 @@ def _error_message(e: Exception) -> str:
     if isinstance(e, groq.RateLimitError) or "rate_limit" in err_str.lower() or "429" in err_str:
         return _rate_limit_message(err_str)
     return "⚠️ **Server error.** Something went wrong while answering your question. Please try again shortly."
+
+
+# ── Chat history ────────────────────────────────────────────────────────────
+
+def _save_chat(req: QueryRequest, result: dict):
+    """Keep the finished turn in the permanent chat history (shown under "Past chats")."""
+    try:
+        chat_store.save_turn(
+            project_id = req.project_id,
+            session_id = req.session_id,
+            question   = req.question,
+            answer     = result.get("final_answer", ""),
+            meta       = {
+                "citations":           result.get("citations", []),
+                "confidence":          result.get("confidence", 0.0),
+                "confidence_detail":   result.get("confidence_detail", {}),
+                "follow_up_questions": result.get("follow_up_questions", []),
+            },
+            scope      = result.get("scope_names") or [],
+        )
+    except Exception as e:
+        logger.warning(f"Chat history write failed: {e}")
 
 
 # ── Audit log ───────────────────────────────────────────────────────────────

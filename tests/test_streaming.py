@@ -43,7 +43,10 @@ class StreamLiveTests(unittest.TestCase):
              mock.patch.object(q, "stream_answer", fake_stream), \
              mock.patch.object(q, "formatter_node", fmt), \
              mock.patch.object(q.session_manager, "add_turn") as add_turn, \
+             mock.patch.object(q, "_save_chat") as save_chat, \
              mock.patch.object(q, "_save_audit") as audit:
+            # the saved chat must follow the same rule as the audit log: finished answers only
+            audit.side_effect = lambda *a, **k: self.assertEqual(save_chat.call_count, 1)
             chain.invoke.return_value = _state()
             events = _events(q._stream_live(_req(), _state()))
         return events, add_turn, audit

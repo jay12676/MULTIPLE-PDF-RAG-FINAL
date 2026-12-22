@@ -321,6 +321,12 @@ def confidence_note(detail) -> str:
     return " · ".join(parts)
 
 
+def chat_label(chat: dict, limit: int = 34) -> str:
+    """Sidebar label for a saved chat: its title, shortened to one line."""
+    title = re.sub(r"\s+", " ", str(chat.get("title") or "Untitled chat")).strip()
+    return title if len(title) <= limit else title[: limit - 1].rstrip() + "…"
+
+
 def unique_document_count(docs) -> int:
     """Distinct files: identical copies (same fingerprint) count once."""
     return len({d.get("content_hash") or d.get("filename") for d in docs})

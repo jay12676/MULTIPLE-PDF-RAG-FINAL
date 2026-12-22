@@ -102,6 +102,30 @@ class APIClient:
             return {"brief": "Could not reach the backend."}
         return _safe_json(resp, {"brief": ""}) if resp.ok else {"brief": ""}
 
+    # ── Chat history ────────────────────────────────────────────────────
+
+    def list_chats(self, project_id: str) -> list:
+        try:
+            resp = requests.get(f"{self.base_url}/chats", params={"project_id": project_id}, timeout=10)
+        except requests.RequestException:
+            return []
+        return _safe_json(resp, []) if resp.ok else []
+
+    def get_chat(self, session_id: str) -> dict:
+        """The saved chat, or {} if it does not exist (or the backend is unreachable)."""
+        try:
+            resp = requests.get(f"{self.base_url}/chats/{session_id}", timeout=15)
+        except requests.RequestException:
+            return {}
+        return _safe_json(resp, {}) if resp.ok else {}
+
+    def delete_chat(self, session_id: str) -> bool:
+        try:
+            resp = requests.delete(f"{self.base_url}/chats/{session_id}", timeout=15)
+        except requests.RequestException:
+            return False
+        return resp.ok
+
     # ── Query ───────────────────────────────────────────────────────────
 
     def query_stream(self, question: str, project_id: str, session_id: str, doc_ids=None):

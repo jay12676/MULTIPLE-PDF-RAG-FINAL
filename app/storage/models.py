@@ -191,3 +191,38 @@ class AuditLog(Base):
     confidence    = Column(Float)
     model_version = Column(String)
     created_at    = Column(DateTime, default=datetime.utcnow)
+
+
+# ---------------------------------------------------------------------------
+# Chat history — every finished conversation, kept until the user deletes it
+# (Redis only holds the last few turns for an hour; this is the permanent copy)
+# ---------------------------------------------------------------------------
+
+class ChatSession(Base):
+    __tablename__ = "chat_sessions"
+
+    session_id = Column(String, primary_key=True)
+    project_id = Column(String, nullable=False, index=True)
+    title      = Column(String, nullable=False)          # the first question, shortened
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+    messages = relationship(
+        "ChatMessage", back_populates="session",
+        cascade="all, delete-orphan", order_by="ChatMessage.position",
+    )
+
+
+class ChatMessage(Base):
+    __tablename__ = "chat_messages"
+
+    id         = Column(String, primary_key=True, default=_uuid)
+    session_id = Column(String, ForeignKey("chat_sessions.session_id"), nullable=False, index=True)
+    position   = Column(Integer, nullable=False)          # order inside the chat
+    role       = Column(String, nullable=False)          # user | assistant
+    content    = Column(Text, nullable=False)
+    # assistant only: JSON of citations, confidence (+ details), follow-ups, documents asked about
+    meta       = Column(Text)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    session = relationship("ChatSession", back_populates="messages")

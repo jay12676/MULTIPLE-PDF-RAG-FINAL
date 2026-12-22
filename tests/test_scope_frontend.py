@@ -65,5 +65,23 @@ class ConfidenceNoteTests(unittest.TestCase):
                       confidence_note({"claims": 1, "backed": 1, "docs_chosen": 3, "docs_used": 1}))
 
 
+
+class ChatClientTests(unittest.TestCase):
+    def test_chat_label(self):
+        from formatting import chat_label
+        self.assertEqual(chat_label({"title": "What PDF1 is about?"}), "What PDF1 is about?")
+        self.assertTrue(chat_label({"title": "x" * 80}).endswith("…"))
+        self.assertEqual(chat_label({}), "Untitled chat")
+
+    def test_history_calls_survive_a_dead_backend(self):
+        api = api_client.APIClient()
+        err = api_client.requests.RequestException("down")
+        with mock.patch.object(api_client.requests, "get", side_effect=err), \
+             mock.patch.object(api_client.requests, "delete", side_effect=err):
+            self.assertEqual(api.list_chats("p"), [])
+            self.assertEqual(api.get_chat("s"), {})
+            self.assertFalse(api.delete_chat("s"))
+
+
 if __name__ == "__main__":
     unittest.main()
