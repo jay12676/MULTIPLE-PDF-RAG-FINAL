@@ -6,10 +6,11 @@ import logging
 
 from typing import Annotated, List, Optional
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 from langchain_groq import ChatGroq
 
 from app.config import settings
+from app.reasoning.ai_errors import ai_failure_message
 from app.storage.db import SessionLocal
 from app.storage import models
 from app.retrieval.scope import scoped_documents
@@ -68,6 +69,7 @@ def generate_brief(project_id: str, doc_ids: Annotated[Optional[List[str]], Quer
 
     except Exception as e:
         logger.error(f"Brief generation failed: {e}")
-        return {"brief": "Could not generate collection brief."}
+        raise HTTPException(503 if ai_failure_message(e) else 500,
+                            ai_failure_message(e) or "Could not generate the collection brief. Please try again.")
     finally:
         db.close()

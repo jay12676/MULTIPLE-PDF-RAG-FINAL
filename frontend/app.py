@@ -405,6 +405,19 @@ def _scope_names():
     return [_labels[i].replace(" · copy", "") for i in (_scope_doc_ids() or []) if i in _labels]
 
 
+def _remember_ai_error(feature: str) -> bool:
+    """After an AI feature call: keep its failure reason to show after the rerun. True = it failed."""
+    st.session_state[f"ai_error_{feature}"] = api.last_error
+    return bool(api.last_error)
+
+
+def _show_ai_error(feature: str):
+    """Show (once) why the last run of this feature produced nothing, e.g. the AI's daily limit."""
+    msg = st.session_state.pop(f"ai_error_{feature}", "")
+    if msg:
+        st.warning(f"**The AI could not run.** {msg}", icon="⚠️")
+
+
 def _scope_banner(what: str):
     """One line on a tab saying it is limited to the chosen PDFs."""
     names = _scope_names()
@@ -686,8 +699,11 @@ with st.sidebar:
         if st.button("📋 Generate Collection Brief", use_container_width=True):
             with st.spinner("Generating briefing…"):
                 brief_data = api.generate_brief(st.session_state["project_id"], _scope_doc_ids())
-            st.session_state["collection_brief"] = brief_data.get("brief", "")
-            st.session_state["brief_scope"] = _scope_key()
+            if brief_data.get("error"):
+                st.warning(f"**The AI could not run.** {brief_data['error']}", icon="⚠️")
+            else:
+                st.session_state["collection_brief"] = brief_data.get("brief", "")
+                st.session_state["brief_scope"] = _scope_key()
         if st.session_state.get("collection_brief"):
             if st.session_state.get("brief_scope") != _scope_key():
                 st.caption("⚠️ Made for a different choice of PDFs. Generate again to update.")
@@ -1297,12 +1313,14 @@ with tab_gaps:
             if st.button("🔍 Find gaps in the chosen PDFs", key="run_gaps_chosen"):
                 with st.spinner("Analysing the chosen PDFs… (15-30s)"):
                     _items = api.run_gaps(st.session_state["project_id"], _scope_doc_ids())
-                st.session_state["gaps_chosen"] = {"key": _scope_key(), "items": _items}
+                if not _remember_ai_error("gaps"):
+                    st.session_state["gaps_chosen"] = {"key": _scope_key(), "items": _items}
                 st.rerun()
         # Results are written to the DB automatically after indexing — always read them fresh
         elif st.button("🔄 Re-analyse Gaps", use_container_width=False, key="run_gaps"):
             with st.spinner("Re-analysing document coverage… (15-30s)"):
                 api.run_gaps(st.session_state["project_id"])
+            _remember_ai_error("gaps")
             _get_gaps.clear()
             st.rerun()
 
@@ -1312,6 +1330,7 @@ with tab_gaps:
     else:
         gaps = _get_gaps(st.session_state["project_id"]) if _gaps_indexed else []
 
+    _show_ai_error("gaps")
     if not gaps and _gaps_indexed and _scope_key():
         st.markdown("""
         <div class="empty-state">
@@ -1374,11 +1393,13 @@ with tab_questions:
             with st.spinner(f"Generating questions{' about: ' + q_topic if q_topic else ''}… (15-30s)"):
                 questions = api.run_questions(st.session_state["project_id"], topic=q_topic,
                                               doc_ids=_scope_doc_ids())
-            st.session_state["questions_cache"] = questions
-            st.session_state["questions_topic"] = q_topic
-            st.session_state["questions_scope"] = _scope_key()
+            if not _remember_ai_error("questions"):      # a failed run keeps the old questions
+                st.session_state["questions_cache"] = questions
+                st.session_state["questions_topic"] = q_topic
+                st.session_state["questions_scope"] = _scope_key()
             st.rerun()
 
+    _show_ai_error("questions")
     questions = st.session_state.get("questions_cache") or []
 
     if not questions and _q_indexed:
@@ -1475,11 +1496,13 @@ with tab_insights:
             with st.spinner(f"Analysing for hidden patterns{' about: ' + i_topic if i_topic else ''}… (15-30s)"):
                 insights = api.run_insights(st.session_state["project_id"], topic=i_topic,
                                             doc_ids=_scope_doc_ids())
-            st.session_state["insights_cache"] = insights
-            st.session_state["insights_topic"] = i_topic
-            st.session_state["insights_scope"] = _scope_key()
+            if not _remember_ai_error("insights"):       # a failed run keeps the old insights
+                st.session_state["insights_cache"] = insights
+                st.session_state["insights_topic"] = i_topic
+                st.session_state["insights_scope"] = _scope_key()
             st.rerun()
 
+    _show_ai_error("insights")
     insights = st.session_state.get("insights_cache") or []
 
     if not insights:
@@ -1532,10 +1555,13 @@ with tab_timeline:
     if st.button("📅 Build Timeline", use_container_width=False, key="run_timeline"):
         with st.spinner("Building timeline… (may take 20-40s for many documents)"):
             timeline_events = api.get_timeline(st.session_state["project_id"], _scope_doc_ids())
+        if api.last_timeline_error:                      # a failed run keeps the old timeline
+            st.warning(f"**The AI could not run.** {api.last_timeline_error}", icon="⚠️")
+        else:
             st.session_state["timeline_events"] = timeline_events
             st.session_state["timeline_scope"] = _scope_key()
-        if not timeline_events:
-            st.warning(api.last_timeline_error or "No timeline events were produced.")
+            if not timeline_events:
+                st.warning("No timeline events were produced.")
 
     # Display cached timeline if available
     timeline_events = st.session_state.get("timeline_events", [])

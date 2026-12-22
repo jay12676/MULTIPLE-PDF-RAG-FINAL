@@ -6,10 +6,11 @@ import logging
 from datetime import datetime
 from typing import Annotated, List, Optional
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 from app.storage.db import SessionLocal
 from app.storage import models
 from app.reasoning.insights_graph import insights_chain
+from app.reasoning.ai_errors import ai_failure_message
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -33,7 +34,8 @@ def run_insights(project_id: str, topic: str = "", doc_ids: Annotated[Optional[L
         })
     except Exception as e:
         logger.error(f"Insights pipeline error: {e}")
-        state = {"insights": [], "doc_map": {}}
+        raise HTTPException(503 if ai_failure_message(e) else 500,
+                            ai_failure_message(e) or "Something went wrong while mining insights. Please try again.")
     if chosen:
         now = datetime.utcnow().isoformat()
         known = set((state.get("doc_map") or {}).values())

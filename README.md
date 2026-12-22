@@ -1044,7 +1044,9 @@ DocuMind/
 │   ├── test_page_view.py             # 18 tests: finding and highlighting the cited sentence, the page-image endpoints
 │   ├── test_visuals.py               # 18 tests: tables -> Markdown, finding figures, image model / OCR fallback
 │   ├── test_evaluation.py            # 18 tests: scoring, creating questions, runs, limits, endpoints
-│   └── test_quality_frontend.py      # 10 tests: page-view captions, badges, the report table, requests
+│   ├── test_quality_frontend.py      # 10 tests: page-view captions, badges, the report table, requests
+│   ├── test_ai_errors.py             # 16 tests: clear messages when the AI's limit is used up, saved results kept
+│   └── test_ai_error_client.py       # 6 tests: the UI keeps and shows why an AI feature failed
 │
 ├── data/
 │   ├── uploads/                      # raw PDFs
@@ -1348,6 +1350,7 @@ docker compose exec -T backend python -W ignore - < tests/test_answer_check.py
 docker compose exec -T backend python -W ignore - < tests/test_page_view.py
 docker compose exec -T backend python -W ignore - < tests/test_visuals.py
 docker compose exec -T backend python -W ignore - < tests/test_evaluation.py
+docker compose exec -T backend python -W ignore - < tests/test_ai_errors.py
 ```
 
 The page-view (18), tables & figures (18) and quality-check (18) tests build their own small
@@ -1358,7 +1361,7 @@ timeline sampler (13), the picker/duplicate/confidence/chat/project helpers (16)
 page-view / quality-report helpers (10) need nothing but Python, so run them from the project folder:
 
 ```bash
-python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year tests.test_doc_sampling tests.test_scope_frontend tests.test_quality_frontend -v
+python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year tests.test_doc_sampling tests.test_scope_frontend tests.test_quality_frontend tests.test_ai_error_client -v
 ```
 
 ---

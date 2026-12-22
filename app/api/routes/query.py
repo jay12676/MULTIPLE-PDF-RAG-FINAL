@@ -1,14 +1,13 @@
 import json
 import logging
-import re
 from typing import List, Optional
 
-import groq
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, field_validator
 
 from app.config import settings
+from app.reasoning.ai_errors import ai_failure_message
 from app.memory import chat_store
 from app.memory.session_manager import MAX_MESSAGES, session_manager
 from app.reasoning.nodes.formatter_node import formatter_node
@@ -185,20 +184,11 @@ def _stream_live(req: QueryRequest, state: dict):
 
 # ── Error helpers ───────────────────────────────────────────────────────────
 
-def _rate_limit_message(error_str: str) -> str:
-    """Build a human-readable rate-limit message, including retry time if available."""
-    retry_match = re.search(r"[Pp]lease try again in ([\w\d.]+)", error_str)
-    retry_info = f" Please try again in **{retry_match.group(1)}**." if retry_match else " Please try again in a few minutes."
-    return (
-        f"⚠️ **Rate limit reached.** The AI model has used its daily token quota.{retry_info}"
-    )
-
-
 def _error_message(e: Exception) -> str:
     """User-facing text for a failed query (rate limit vs. anything else)."""
-    err_str = str(e)
-    if isinstance(e, groq.RateLimitError) or "rate_limit" in err_str.lower() or "429" in err_str:
-        return _rate_limit_message(err_str)
+    friendly = ai_failure_message(e)
+    if friendly:
+        return f"⚠️ **The AI could not answer.** {friendly}"
     return "⚠️ **Server error.** Something went wrong while answering your question. Please try again shortly."
 
 

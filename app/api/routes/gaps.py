@@ -6,10 +6,11 @@ import logging
 from datetime import datetime
 from typing import Annotated, List, Optional
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 from app.storage.db import SessionLocal
 from app.storage import models
 from app.reasoning.gap_graph import gap_chain
+from app.reasoning.ai_errors import ai_failure_message
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -32,7 +33,8 @@ def run_gaps(project_id: str, doc_ids: Annotated[Optional[List[str]], Query()] =
         })
     except Exception as e:
         logger.error(f"Gap pipeline error: {e}")
-        state = {"gaps": []}
+        raise HTTPException(503 if ai_failure_message(e) else 500,
+                            ai_failure_message(e) or "Something went wrong while looking for gaps. Please try again.")
     if chosen:
         now = datetime.utcnow().isoformat()
         return [{"id": f"chosen-{i}", "topic": g.get("topic", "Unknown"),

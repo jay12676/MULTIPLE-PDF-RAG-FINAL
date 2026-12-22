@@ -6,8 +6,9 @@ import logging
 
 from typing import Annotated, List, Optional
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 from app.reasoning.timeline_graph import timeline_chain
+from app.reasoning.ai_errors import ai_failure_message
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -30,4 +31,5 @@ def get_timeline(project_id: str, doc_ids: Annotated[Optional[List[str]], Query(
         return {"timeline": result.get("timeline", [])}
     except Exception as e:
         logger.error(f"Timeline pipeline error: {e}")
-        return {"timeline": [], "error": str(e)}
+        raise HTTPException(503 if ai_failure_message(e) else 500,
+                            ai_failure_message(e) or "Something went wrong while building the timeline. Please try again.")

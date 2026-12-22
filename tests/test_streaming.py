@@ -102,8 +102,10 @@ class StreamLiveTests(unittest.TestCase):
 
     def test_rate_limit_text(self):
         msg = q._error_message(RuntimeError("Error 429 rate_limit_exceeded. Please try again in 7m12s."))
-        self.assertIn("Rate limit", msg)
+        self.assertIn("busy", msg)          # a per-minute limit, not the daily one
         self.assertIn("7m12s", msg)
+        daily = q._error_message(RuntimeError("429 rate_limit_exceeded requests per day (RPD). Please try again in 14m24s."))
+        self.assertIn("daily request limit", daily)
         self.assertIn("Server error", q._error_message(RuntimeError("anything else")))
 
 

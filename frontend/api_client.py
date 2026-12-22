@@ -32,6 +32,28 @@ class APIClient:
     def __init__(self, base_url: str = BACKEND_URL):
         self.base_url = base_url
         self.last_timeline_error = ""
+        self.last_error = ""     # why the last AI feature call (gaps, questions, ...) failed; "" = it worked
+
+    def _run_ai(self, method: str, path: str, params: dict, timeout: int, default):
+        """
+        Call an AI feature endpoint. On failure return `default` and keep the reason in
+        self.last_error (e.g. "The AI service's daily request limit is used up ...").
+        """
+        self.last_error = ""
+        try:
+            resp = requests.request(method, f"{self.base_url}{path}", params=params, timeout=timeout)
+        except requests.Timeout:
+            self.last_error = "This took too long and was stopped. Please try again."
+            return default
+        except requests.RequestException:
+            self.last_error = "Could not reach the backend. Is it running?"
+            return default
+        if not resp.ok:
+            detail = _error_detail(resp)
+            self.last_error = detail if not detail.startswith("HTTP ") else (
+                f"Something went wrong on the backend ({detail}). Please try again.")
+            return default
+        return _safe_json(resp, default)
 
     # ── Upload ──────────────────────────────────────────────────────────
 
@@ -174,15 +196,11 @@ class APIClient:
         return _safe_json(resp, {}) if resp.ok else {}
 
     def generate_brief(self, project_id: str, doc_ids=None) -> dict:
-        try:
-            resp = requests.post(
-                f"{self.base_url}/brief",
-                params=_with_docs({"project_id": project_id}, doc_ids),
-                timeout=60,
-            )
-        except requests.RequestException:
-            return {"brief": "Could not reach the backend."}
-        return _safe_json(resp, {"brief": ""}) if resp.ok else {"brief": ""}
+        """{"brief": text}; on failure {"brief": "", "error": reason}."""
+        body = self._run_ai("POST", "/brief", _with_docs({"project_id": project_id}, doc_ids), 60, None)
+        if body is None:
+            return {"brief": "", "error": self.last_error}
+        return body
 
     # ── Projects ────────────────────────────────────────────────────────
 
@@ -337,12 +355,8 @@ class APIClient:
 
     def run_gaps(self, project_id: str, doc_ids=None) -> list:
         """Runs pipeline synchronously — returns results directly when done."""
-        resp = requests.post(
-            f"{self.base_url}/gaps/run",
-            params=_with_docs({"project_id": project_id}, doc_ids),
-            timeout=300,
-        )
-        return _safe_json(resp, []) if resp.ok else []
+        # On failure: [] and the reason in self.last_error
+        return self._run_ai("POST", "/gaps/run", _with_docs({"project_id": project_id}, doc_ids), 300, [])
 
     def get_gaps(self, project_id: str) -> list:
         resp = requests.get(
@@ -353,12 +367,8 @@ class APIClient:
 
     def run_questions(self, project_id: str, topic: str = "", doc_ids=None) -> list:
         """Runs pipeline synchronously — returns results directly when done."""
-        resp = requests.post(
-            f"{self.base_url}/questions/run",
-            params=_with_docs({"project_id": project_id, "topic": topic}, doc_ids),
-            timeout=300,
-        )
-        return _safe_json(resp, []) if resp.ok else []
+        # On failure: [] and the reason in self.last_error
+        return self._run_ai("POST", "/questions/run", _with_docs({"project_id": project_id, "topic": topic}, doc_ids), 300, [])
 
     def get_questions(self, project_id: str) -> list:
         resp = requests.get(
@@ -369,12 +379,8 @@ class APIClient:
 
     def run_insights(self, project_id: str, topic: str = "", doc_ids=None) -> list:
         """Runs pipeline synchronously — returns results directly when done."""
-        resp = requests.post(
-            f"{self.base_url}/insights/run",
-            params=_with_docs({"project_id": project_id, "topic": topic}, doc_ids),
-            timeout=300,
-        )
-        return _safe_json(resp, []) if resp.ok else []
+        # On failure: [] and the reason in self.last_error
+        return self._run_ai("POST", "/insights/run", _with_docs({"project_id": project_id, "topic": topic}, doc_ids), 300, [])
 
     def get_insights(self, project_id: str) -> list:
         resp = requests.get(
@@ -384,16 +390,9 @@ class APIClient:
         return _safe_json(resp, []) if resp.ok else []
 
     def get_timeline(self, project_id: str, doc_ids=None) -> list:
-        resp = requests.post(
-            f"{self.base_url}/timeline",
-            params=_with_docs({"project_id": project_id}, doc_ids),
-            timeout=120,
-        )
-        if not resp.ok:
-            return []
-        body = _safe_json(resp, {})
-        self.last_timeline_error = body.get("error", "")
-        return body.get("timeline", [])
+        body = self._run_ai("POST", "/timeline", _with_docs({"project_id": project_id}, doc_ids), 180, {})
+        self.last_timeline_error = self.last_error or (body or {}).get("error", "")
+        return (body or {}).get("timeline", [])
 
     # ── Health ──────────────────────────────────────────────────────────
 

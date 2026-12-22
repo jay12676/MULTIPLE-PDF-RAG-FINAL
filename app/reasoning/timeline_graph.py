@@ -26,6 +26,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from langgraph.graph import StateGraph, END
 
 from app.config import settings
+from app.reasoning.ai_errors import raise_if_ai_down
 from app.reasoning.doc_sampling import sample_passages
 from app.reasoning.doc_year import detect_year
 from app.storage.db import SessionLocal
@@ -165,6 +166,7 @@ Respond with only the JSON object, no markdown."""
                 event = json.loads(raw)
                 events = event.get("events", []) if isinstance(event, dict) else []
             except Exception as e:
+                raise_if_ai_down(e)   # tell the user, and keep the saved results
                 logger.warning(f"Timeline extraction failed for {doc['filename']}: {e}")
                 events = []
 

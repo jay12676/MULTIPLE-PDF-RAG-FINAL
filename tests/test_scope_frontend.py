@@ -117,7 +117,7 @@ class CitationStyleTests(unittest.TestCase):
     def test_feature_calls_send_the_choice(self):
         api = api_client.APIClient()
         ok = mock.Mock(ok=True, json=lambda: [])
-        with mock.patch.object(api_client.requests, "post", return_value=ok) as post:
+        with mock.patch.object(api_client.requests, "request", return_value=ok) as post:
             api.run_gaps("p", ["a", "b"])
             self.assertEqual(post.call_args.kwargs["params"]["doc_ids"], ["a", "b"])
             api.run_gaps("p")

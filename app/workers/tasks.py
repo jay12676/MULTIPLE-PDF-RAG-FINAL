@@ -302,6 +302,8 @@ def run_gaps_task(self, project_id: str):
         logger.info(f"[gaps] auto-run done for project={project_id}")
     except Exception as exc:
         logger.warning(f"[gaps] auto-run failed for project={project_id}: {exc}")
+        if "daily request limit" in str(exc):     # waiting 30 s will not refill a per-day limit
+            return
         try:
             self.retry(exc=exc)
         except Exception:

@@ -16,6 +16,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from langgraph.graph import StateGraph, END
 
 from app.config import settings
+from app.reasoning.ai_errors import raise_if_ai_down
 from app.storage.db import SessionLocal
 from app.storage import models
 from app.retrieval.scope import scoped_documents
@@ -122,6 +123,7 @@ Respond with only the JSON array, no markdown."""
                 raw = raw[4:]
         insights = json.loads(raw)
     except Exception as e:
+        raise_if_ai_down(e)   # tell the user, and keep the saved results
         logger.warning(f"Insight mining failed: {e}")
         insights = []
 
