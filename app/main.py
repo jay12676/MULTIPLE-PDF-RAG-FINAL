@@ -1,10 +1,12 @@
 import os
 import logging
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.storage.db import create_tables, SessionLocal
+from app.storage.project_names import RULE as PROJECT_ID_RULE, InvalidProjectId, is_valid_project_id
 from app.storage import models
 from app.storage.bm25_store import bm25_store
 from app.storage.index_rebuild import rebuild_project_indexes
@@ -103,6 +105,20 @@ def _upgrade_keyword_indexes():
 
 
 # Register routes
+# Project names become folder names: refuse unsafe ones before any route runs.
+@app.middleware("http")
+async def reject_unsafe_project_ids(request: Request, call_next):
+    for value in request.query_params.getlist("project_id"):
+        if not is_valid_project_id(value):
+            return JSONResponse(status_code=400, content={"detail": PROJECT_ID_RULE})
+    return await call_next(request)
+
+
+@app.exception_handler(InvalidProjectId)
+async def invalid_project_id(_request: Request, exc: InvalidProjectId):
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
 app.include_router(upload.router,         tags=["Upload"])
 app.include_router(documents.router,      tags=["Documents"])
 app.include_router(jobs.router,           tags=["Jobs"])

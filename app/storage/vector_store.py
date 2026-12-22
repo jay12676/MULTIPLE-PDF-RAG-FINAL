@@ -9,6 +9,7 @@ import faiss
 import numpy as np
 
 from app.config import settings
+from app.storage.project_names import project_index_dir
 
 logger = logging.getLogger(__name__)
 
@@ -213,7 +214,7 @@ class VectorStore:
     # ------------------------------------------------------------------
 
     def _project_dir(self, project_id: str) -> str:
-        path = os.path.join(settings.INDEX_DIR, project_id)
+        path = project_index_dir(project_id)          # refuses names like "../x"
         os.makedirs(path, exist_ok=True)
         return path
 

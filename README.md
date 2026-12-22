@@ -870,6 +870,7 @@ DocuMind/
 │   ├── storage/
 │   │   ├── vector_store.py           # FAISS HNSW per project, atomic writes
 │   │   ├── bm25_store.py             # BM25 per project, punctuation-aware tokenizer
+│   │   ├── project_names.py          # safe project names (never a path outside data/indexes)
 │   │   ├── file_hash.py              # SHA-256 fingerprint used to spot duplicate uploads
 │   │   ├── index_rebuild.py          # one shared rebuild (re-uses stored vectors)
 │   │   ├── locks.py                  # per-project Redis lock for index writers
@@ -904,12 +905,13 @@ DocuMind/
 │       └── tasks.py                  # ingest_pdf + gaps / contradictions / source guide
 │
 ├── tests/
+│   ├── test_project_names.py         # 8 tests: unsafe project names are refused everywhere
 │   ├── test_scoped_features.py       # 8 tests: "Use these PDFs" in contradictions, gaps, questions, insights, timeline, brief
 │   ├── test_projects.py              # 2 tests: the project list (counts, newest first)
 │   ├── test_chat_history.py          # 12 tests: saving, reopening, continuing and deleting chats
 │   ├── test_answer_check.py          # 23 tests: confidence = how well the PDFs back the answer
 │   ├── test_doc_scope.py             # 24 tests: ask-about-chosen-documents + duplicate uploads
-│   ├── test_scope_frontend.py        # 14 tests: duplicate notice, picker labels, confidence line, chat and project labels, citation style, requests
+│   ├── test_scope_frontend.py        # 15 tests: duplicate notice, picker labels, confidence line, chat and project labels, citation style, name rule, requests
 │   ├── test_index_reliability.py     # 16 tests: index consistency + keyword tokenizer
 │   ├── test_answer_format.py         # 40 tests: how answers are rendered in the chat (lists, tables, maths)
 │   ├── test_doc_year.py              # 17 tests: how a document's year is detected
@@ -1205,6 +1207,7 @@ docker compose exec -T backend python -W ignore - < tests/test_session_memory.py
 docker compose exec -T backend python -W ignore - < tests/test_chat_history.py
 docker compose exec -T backend python -W ignore - < tests/test_projects.py
 docker compose exec -T backend python -W ignore - < tests/test_scoped_features.py
+docker compose exec -T backend python -W ignore - < tests/test_project_names.py
 docker compose exec -T backend python -W ignore - < tests/test_followup.py
 docker compose exec -T backend python -W ignore - < tests/test_contradiction_reliability.py
 docker compose exec -T backend python -W ignore - < tests/test_doc_scope.py
@@ -1212,7 +1215,7 @@ docker compose exec -T backend python -W ignore - < tests/test_answer_check.py
 ```
 
 The answer renderer (40 tests), the stream reader (6), the year detector (17), the
-timeline sampler (13) and the picker/duplicate/confidence/chat/project helpers (14) need nothing but Python, so run them from the project folder:
+timeline sampler (13) and the picker/duplicate/confidence/chat/project helpers (15) need nothing but Python, so run them from the project folder:
 
 ```bash
 python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year tests.test_doc_sampling tests.test_scope_frontend -v
@@ -1222,6 +1225,10 @@ python -m unittest tests.test_answer_format tests.test_stream_client tests.test_
 
 ## Known Limitations
 
+- **Project names are restricted.** They become folder names, so the API accepts only 1-64
+  letters, digits, `-` and `_`, starting with a letter or digit. Anything else (for example
+  `../x`) is refused with HTTP 400 (422 for `/query`), and the index stores check again before
+  building a path.
 - **A project exists through what it holds.** The project dropdown lists projects that have a PDF
   or a saved chat. A new, empty project disappears from the list once you switch away from it
   (nothing is lost, it had nothing in it). Typed project names are limited to letters, digits,

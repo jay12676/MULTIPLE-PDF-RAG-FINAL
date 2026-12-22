@@ -6,7 +6,7 @@ from typing import List, Optional
 import groq
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from app.config import settings
 from app.memory import chat_store
@@ -16,6 +16,7 @@ from app.reasoning.nodes.reasoning_node import stream_answer
 from app.reasoning.qa_graph import prepare_chain, qa_chain
 from app.storage.db import SessionLocal
 from app.storage import models
+from app.storage.project_names import check_project_id
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -31,6 +32,11 @@ class QueryRequest(BaseModel):
     stream:     bool = True
     # Ask only about these documents (their doc_ids). None or empty = every document.
     doc_ids:    Optional[List[str]] = None
+
+    @field_validator("project_id")
+    @classmethod
+    def _safe_project_id(cls, value: str) -> str:
+        return check_project_id(value)       # a name like "../x" is refused (422)
 
 
 # ── Endpoint ────────────────────────────────────────────────────────────────

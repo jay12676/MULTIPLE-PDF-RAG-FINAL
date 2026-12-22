@@ -9,6 +9,7 @@ from app.config import settings
 from app.storage.db import SessionLocal
 from app.storage import models
 from app.storage.file_hash import sha256_bytes
+from app.storage.project_names import RULE as PROJECT_ID_RULE, is_valid_project_id
 from app.workers.tasks import ingest_pdf
 
 router = APIRouter()
@@ -36,6 +37,9 @@ def upload_pdfs(
 
     Streamlit then polls GET /jobs/{job_id} to track each file's progress.
     """
+    if not is_valid_project_id(project_id):
+        raise HTTPException(status_code=400, detail=PROJECT_ID_RULE)
+
     accepted = []
     rejected = []
     duplicates = []

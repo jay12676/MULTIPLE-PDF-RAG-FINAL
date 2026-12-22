@@ -127,5 +127,17 @@ class CitationStyleTests(unittest.TestCase):
             self.assertEqual(get.call_args.kwargs["params"]["doc_ids"], ["a"])
 
 
+
+class ProjectNameRuleTests(unittest.TestCase):
+    def test_cleaned_names_always_pass_the_backend_rule(self):
+        import re
+        from formatting import clean_project_name
+        backend_rule = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")      # app/storage/project_names.py
+        for raw in ("My Internship!", "../../x", "  --a_b--  ", "ünï code", "x" * 99, "-_-a", "Q3 report (v2)"):
+            name = clean_project_name(raw)
+            if name:
+                self.assertTrue(backend_rule.fullmatch(name), (raw, name))
+
+
 if __name__ == "__main__":
     unittest.main()

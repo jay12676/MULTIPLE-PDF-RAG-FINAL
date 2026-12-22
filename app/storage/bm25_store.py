@@ -9,6 +9,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 from rank_bm25 import BM25Okapi
 
 from app.config import settings
+from app.storage.project_names import project_index_dir
 
 logger = logging.getLogger(__name__)
 
@@ -268,7 +269,7 @@ class BM25Store:
         return _legacy_tokenize
 
     def _store_path(self, project_id: str) -> str:
-        dir_path = os.path.join(settings.INDEX_DIR, project_id)
+        dir_path = project_index_dir(project_id)      # refuses names like "../x"
         os.makedirs(dir_path, exist_ok=True)
         return os.path.join(dir_path, "bm25.pkl")
 
