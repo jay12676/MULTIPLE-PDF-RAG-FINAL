@@ -16,11 +16,25 @@ logger = logging.getLogger(__name__)
 
 # Bump this whenever tokenize() changes. An index saved with an older version is
 # detected on load and re-tokenised from the chunk text kept in SQLite.
-TOKENIZER_VERSION = 2
+TOKENIZER_VERSION = 3
 
 _WORD     = re.compile(r"\w+(?:[-./]\w+)*")      # a word, optionally joined by - . /
 _JOINERS  = re.compile(r"[-./]")
 _POSSESSIVE = re.compile(r"(?<=\w)['\u2019]s\b")
+# A word broken across two lines by the PDF: "con- troversy", "con-\ntroversy".
+# The second half starts with a small letter; "pre- and post-test" is a real phrase, not a break.
+_LINE_BREAK_HYPHEN = re.compile(r"(\w+)-(?:[ \t]*\r?\n[ \t]*|[ \t]+)(?!(?:and|or|nor|to)\b)([a-z]\w*)")
+
+
+def _join_line_breaks(text: str) -> str:
+    """
+    "con- troversy" -> "controversy con-troversy": the joined word is what people search
+    for, and the hyphenated form is kept in case it was a real compound ("well- known").
+    Only a hyphen followed by a space or line break is touched; "d-separation" is not.
+    """
+    def fix(m):
+        return f"{m.group(1)}{m.group(2)} {m.group(1)}-{m.group(2)}"
+    return _LINE_BREAK_HYPHEN.sub(fix, text)
 
 
 def tokenize(text: str) -> List[str]:
@@ -36,8 +50,9 @@ def tokenize(text: str) -> List[str]:
       - lower-cased, punctuation dropped, possessives removed ("Pearl's" -> "pearl")
       - words joined by - . / keep the whole term AND each part, so both
         "d-separation" and "separation" match, and "ICD-10", "18.5", "U.S." stay exact
+      - a word the PDF broke over two lines ("con- troversy") is joined back ("controversy")
     """
-    text = unicodedata.normalize("NFKC", text).casefold()
+    text = _join_line_breaks(unicodedata.normalize("NFKC", text)).casefold()
     text = _POSSESSIVE.sub("", text)
     tokens: List[str] = []
     for m in _WORD.finditer(text):

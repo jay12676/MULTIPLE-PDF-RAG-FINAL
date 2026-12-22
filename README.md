@@ -176,11 +176,16 @@ Automatically scans all uploaded PDFs and surfaces places where they disagree.
 Triggered: after all PDFs are indexed OR on-demand via button
 
 Pipeline (for every pair of documents):
-  1. Pick up to 8 substantial passages from the smaller document
+  1. Pick up to 40 substantial passages spread across the smaller document
      (skips thin passages, front matter, contents pages, bibliographies)
   2. For each one, find the best matching passage in the other document:
      vector search restricted to that document, then cross-encoder rerank.
-     No close match on the same topic → skip it.
+     No close match on the same topic → skip it. This step uses only the
+     local models, so it costs no AI-service calls.
+  2b. Keep the 8 best-matched pairs: where both documents most clearly talk
+     about the same thing (small bonus when both state numbers; two passages
+     landing on the same counterpart are checked once). Only these 8 go to
+     the AI, so the AI cost per pair stays the same as before.
   3. A strict judge decides: do the two passages answer the SAME question
      and give INCOMPATIBLE answers? History, background, criticised views
      and differences of method or scope do not count.
@@ -796,6 +801,15 @@ full upload from about 458 s to 147 s.
   "FDA," and "(DAG)" were different tokens from "FDA" and "DAG". An index built with the old
   tokenizer is detected by a version stamp and re-tokenised from the stored chunk text at
   startup (no re-embedding, well under a second).
+- **Words split by a PDF line break are joined back.** "con- troversy" (a word hyphenated
+  across two lines) is indexed as "controversy" as well, so a keyword search for the whole word
+  finds it (4 more passages in the Pearl book for "controversy"). The hyphenated form is kept
+  too, for real compounds ("well- known"); "pre- and post-test" and "d-separation" are left alone.
+- **The contradiction scan looks wider before it asks the AI.** It matches up to 40 passages
+  per document pair with the local models, then sends the 8 best-matched pairs to the AI judge.
+  Before, it sent the first 8 evenly-spaced passages, several of which had no counterpart and
+  were wasted. The counterpart search is restricted to the other document, so a large book can
+  no longer crowd a small document out of the results.
 - **Timeline years come from the document, not the model.** `app/reasoning/doc_year.py` reads
   the copyright and publication notices (`© Judea Pearl 2000, 2009`, `Second edition 2009`),
   dated first-page lines and the file name, and ignores years that are not the publication year:
@@ -912,7 +926,7 @@ DocuMind/
 │   ├── test_answer_check.py          # 28 tests: confidence = how well the PDFs back the answer
 │   ├── test_doc_scope.py             # 24 tests: ask-about-chosen-documents + duplicate uploads
 │   ├── test_scope_frontend.py        # 16 tests: duplicate notice, picker labels, confidence line, not-found warning, chat and project labels, citation style, name rule, requests
-│   ├── test_index_reliability.py     # 16 tests: index consistency + keyword tokenizer
+│   ├── test_index_reliability.py     # 18 tests: index consistency + keyword tokenizer
 │   ├── test_answer_format.py         # 40 tests: how answers are rendered in the chat (lists, tables, maths)
 │   ├── test_doc_year.py              # 17 tests: how a document's year is detected
 │   ├── test_streaming.py             # 7 tests: the live /query stream (order, errors, saving)
@@ -920,7 +934,7 @@ DocuMind/
 │   ├── test_doc_sampling.py          # 13 tests: which passages the timeline reads
 │   ├── test_session_memory.py        # 12 tests: chat history in Redis (concurrent turns, window, TTL)
 │   ├── test_followup.py              # 23 tests: rewriting follow-up questions for search
-│   └── test_contradiction_reliability.py  # 44 tests: rate limits, reviewer vote, safe saving, status
+│   └── test_contradiction_reliability.py  # 52 tests: rate limits, shortlist, reviewer vote, safe saving, status
 │
 ├── data/
 │   ├── uploads/                      # raw PDFs
@@ -1258,9 +1272,6 @@ python -m unittest tests.test_answer_format tests.test_stream_client tests.test_
 - **The chosen-PDFs part of the confidence applies to comparison questions only** ("difference",
   "compare", "both", "vs"...). "What is X?" may rightly be answered from one PDF.
 
-- **Words split by a PDF line break stay split.** A word hyphenated across two lines
-  ("con- troversy") is indexed as two fragments, so a search for the whole word misses it.
-  Semantic search still finds the passage.
 - **A word that is in every chunk scores 0 in keyword search.** This is how the `rank_bm25`
   library behaves on a very small project (a few chunks). Semantic search is unaffected, and it
   does not happen on real documents.

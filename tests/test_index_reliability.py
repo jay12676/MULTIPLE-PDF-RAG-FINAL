@@ -170,6 +170,23 @@ class BM25TokenizerTests(_IsolatedIndexDir):
         for bad in ("fda,", "(dag)", "s", "pearl\u2019s"):
             self.assertNotIn(bad, toks)
 
+    def test_word_broken_over_two_lines_is_joined(self):
+        """A PDF line break inside a word ("con- troversy") must still match "controversy"."""
+        from app.storage.bm25_store import tokenize
+        for text in ("a con- troversy arose", "a con-\ntroversy arose", "a con-  \n  troversy arose"):
+            self.assertIn("controversy", tokenize(text), repr(text))
+        self.assertIn("well-known", tokenize("a well- known result"))        # a real compound still matches
+        self.assertNotIn("dseparation", tokenize("d-separation"))           # ordinary compounds untouched
+        self.assertNotIn("preand", tokenize("pre- and post-test"))          # "pre- and post-" is not a break
+        self.assertNotIn("ab", tokenize("A- B"))                            # next part must start lower-case
+
+    def test_broken_word_is_found_by_keyword_search(self):
+        from app.storage.bm25_store import BM25Store
+        s = BM25Store()
+        s.add(self.pid, ["There was much con- troversy about it.", "unrelated one", "unrelated two",
+                         "unrelated three", "unrelated four"], ["c1", "c2", "c3", "c4", "c5"])
+        self.assertEqual([c for c, _ in s.search(self.pid, "controversy", top_k=5)], ["c1"])
+
     def test_bare_word_matches_punctuated_text(self):
         """The reported bug: 'FDA' must find a chunk that says 'FDA,' or '(FDA)'."""
         from app.storage.bm25_store import BM25Store

@@ -306,6 +306,74 @@ class ComparePairsTests(unittest.TestCase):
         self.assertEqual(len(out["contradictions"]), 1)
 
 
+class ShortlistTests(unittest.TestCase):
+    """Many passages are matched locally; only the best-matched few go to the AI judge."""
+
+    def _seeds(self, n):
+        return [{"chunk_id": f"s{i}", "text": f"seed passage {i}", "page": i} for i in range(n)]
+
+    def _run(self, seeds, matches):
+        def fake(project_id, text, other_id, allowed=None):
+            m = matches(int(text.split()[-1]))
+            if isinstance(m, Exception):
+                raise m
+            return m
+        with mock.patch.object(cg, "_doc_chunk_ids", return_value={"x"}), \
+             mock.patch.object(cg, "_best_counterpart", side_effect=fake):
+            return cg._shortlist("p", seeds, "dB")
+
+    def test_few_seeds_are_all_checked_without_matching(self):
+        seeds = self._seeds(cg.SEEDS_PER_PAIR)
+        with mock.patch.object(cg, "_best_counterpart") as bc:
+            out = cg._shortlist("p", seeds, "dB")
+        self.assertEqual(out["seeds"], seeds); bc.assert_not_called()
+
+    def test_best_matched_passages_are_chosen(self):
+        n = cg.SEEDS_PER_PAIR * 5
+        out = self._run(self._seeds(n), lambda i: {"chunk_id": f"m{i}", "text": "t", "page": 1, "score": float(i)})
+        self.assertEqual(len(out["seeds"]), cg.SEEDS_PER_PAIR)
+        self.assertEqual([s["chunk_id"] for s in out["seeds"]], [f"s{i}" for i in range(n - 1, n - 1 - cg.SEEDS_PER_PAIR, -1)])
+        self.assertTrue(all("match" in s for s in out["seeds"]))           # the AI check reuses the match
+        self.assertEqual((out["failed"], out["looked_at"]), (0, n))
+
+    def test_passages_without_a_real_counterpart_are_dropped(self):
+        out = self._run(self._seeds(20), lambda i: None if i % 2 else
+                        {"chunk_id": f"m{i}", "text": "t", "page": 1, "score": 1.0})
+        self.assertTrue(all(int(s["chunk_id"][1:]) % 2 == 0 for s in out["seeds"]))
+
+    def test_same_counterpart_is_checked_once(self):
+        out = self._run(self._seeds(20), lambda i: {"chunk_id": "same", "text": "t", "page": 1, "score": float(i)})
+        self.assertEqual([s["chunk_id"] for s in out["seeds"]], ["s19"])
+
+    def test_passages_that_both_state_numbers_get_a_small_bonus(self):
+        seeds = self._seeds(20)
+        seeds[3]["text"] = "the limit is 4000 IU 3"
+        def m(i):
+            return {"chunk_id": f"m{i}", "text": "the limit is 10000 IU" if i == 3 else "words",
+                    "page": 1, "score": 1.0 if i == 3 else 0.9}
+        out = self._run(seeds, m)
+        self.assertEqual(out["seeds"][0]["chunk_id"], "s3")
+
+    def test_matching_errors_are_counted(self):
+        out = self._run(self._seeds(20), lambda i: RuntimeError("boom") if i < 3 else
+                        {"chunk_id": f"m{i}", "text": "t", "page": 1, "score": 1.0})
+        self.assertEqual(out["failed"], 3)
+
+    def test_check_pair_reuses_the_shortlist_match(self):
+        seed = dict(SEED, match=MATCH)
+        with mock.patch.object(cg, "_best_counterpart") as bc, \
+             mock.patch.object(cg, "_ask", return_value=VERDICT), \
+             mock.patch.object(cg, "_review", return_value=True):
+            out = cg._check_pair("p", {"filename": "A.pdf"}, {"filename": "B.pdf"}, seed, "docB")
+        bc.assert_not_called()
+        self.assertEqual(out["found"]["topic"], "Upper intake")
+
+    def test_matching_errors_make_the_scan_incomplete(self):
+        with mock.patch.object(cg, "_shortlist", return_value={"seeds": [], "failed": 2, "looked_at": 40}):
+            out = cg.compare_pairs(_state(4))
+        self.assertEqual(out["scan"], {"checks_total": 2, "checks_failed": 2, "reason": "error"})
+
+
 # ── saving, status and cleanup (real database) ──────────────────────────────
 
 def _item(doc1, doc2, topic, qa=None, qb=None):

@@ -7,11 +7,15 @@ Flow:
   load_chunks -> compare_pairs -> save_contradictions -> END
 
 Strategy (built to avoid false positives):
-  1. Seed passages: substantive level-3 paragraphs sampled evenly across the
-     smaller document of each pair (bibliography / table-of-contents skipped).
+  1. Seed passages: up to CANDIDATE_SEEDS substantive level-3 paragraphs sampled evenly
+     across the smaller document of each pair (bibliography / table-of-contents skipped).
   2. For each seed, find the most similar passage in the other document
      (vector search restricted to that document, then cross-encoder rerank).
      This makes sure both sides talk about the SAME subject.
+  2b. Shortlist: this matching runs on the local models only (no AI-service cost), so many
+     passages can be looked at. Only the SEEDS_PER_PAIR best-matched pairs go on to the AI
+     judge: the places where both documents most clearly discuss the same thing, with a
+     small preference for passages that both state numbers (where conflicts usually are).
   3. A strict judge decides whether the two passages make incompatible claims
      that are each the document's own position (not history, background,
      criticised views or examples).
@@ -57,7 +61,10 @@ _llm = ChatGroq(
     max_retries=0,        # retries are handled in _ask(), where limits are understood
 )
 
-SEEDS_PER_PAIR   = 8      # passages compared per document pair (bounds LLM cost)
+SEEDS_PER_PAIR   = 8      # passages per document pair sent to the AI judge (bounds LLM cost)
+CANDIDATE_SEEDS  = 40     # passages per document matched locally to choose those 8
+NUMBER_BONUS     = 0.5    # added to the match score when both passages state numbers
+SHORTLIST_WORKERS = 4
 MIN_SEED_WORDS   = 40     # ignore thin passages (slides have short pages)
 CANDIDATES       = 6      # counterpart candidates reranked per seed
 MIN_RELEVANCE    = 0.5    # cross-encoder logit the best counterpart must exceed
@@ -235,7 +242,7 @@ def load_chunks(state: ContradictionState) -> ContradictionState:
             ]
             seeds = [
                 {"chunk_id": r.chunk_id, "text": r.text, "page": r.page_number}
-                for r in _sample_evenly(good, SEEDS_PER_PAIR)
+                for r in _sample_evenly(good, CANDIDATE_SEEDS)
             ]
             if seeds:
                 doc_chunks[doc.doc_id] = {
@@ -248,7 +255,18 @@ def load_chunks(state: ContradictionState) -> ContradictionState:
         db.close()
 
 
-def _best_counterpart(project_id: str, seed_text: str, other_doc_id: str) -> Optional[dict]:
+def _doc_chunk_ids(doc_id: str) -> set:
+    """The level-3 chunk ids of one document (the search is restricted to these)."""
+    db = SessionLocal()
+    try:
+        return {cid for (cid,) in db.query(models.Chunk.chunk_id)
+                .filter(models.Chunk.doc_id == doc_id, models.Chunk.level == 3)}
+    finally:
+        db.close()
+
+
+def _best_counterpart(project_id: str, seed_text: str, other_doc_id: str,
+                      allowed_ids: Optional[set] = None) -> Optional[dict]:
     """Most similar usable passage to `seed_text` inside `other_doc_id`."""
     # Imported lazily: loads the ONNX models only when this feature actually runs
     from app.ingestion.embedder import embedder
@@ -256,7 +274,12 @@ def _best_counterpart(project_id: str, seed_text: str, other_doc_id: str) -> Opt
     from app.storage.vector_store import vector_store
 
     query = " ".join(seed_text.split()[:200])
-    hits = vector_store.search(project_id, embedder.embed_query(query), top_k=400)
+    if allowed_ids is None:
+        allowed_ids = _doc_chunk_ids(other_doc_id)
+    # Searching inside the other document only: in a project-wide search a large book
+    # could fill every one of the top results, leaving a small document with no match.
+    hits = vector_store.search(project_id, embedder.embed_query(query), top_k=CANDIDATES * 4,
+                               allowed_ids=allowed_ids)
     if not hits:
         return None
     order = {cid: i for i, (cid, _) in enumerate(hits)}
@@ -285,7 +308,7 @@ def _best_counterpart(project_id: str, seed_text: str, other_doc_id: str) -> Opt
         if score <= MIN_RELEVANCE:
             return None
         best = next(r for r in rows if r.chunk_id == best_id)
-        return {"text": best.text, "page": best.page_number, "score": score}
+        return {"chunk_id": best.chunk_id, "text": best.text, "page": best.page_number, "score": score}
     finally:
         db.close()
 
@@ -375,7 +398,8 @@ def _check_pair(project_id: str, seed_doc: dict, other_doc: dict,
     if stop is not None and stop.is_set():
         return {"found": None, "failed": True, "reason": "skipped"}
     try:
-        match = _best_counterpart(project_id, seed["text"], other_id)
+        # The shortlist has usually matched it already; otherwise match it now.
+        match = seed["match"] if "match" in seed else _best_counterpart(project_id, seed["text"], other_id)
         if not match:
             return {"found": None, "failed": False, "reason": ""}
 
@@ -414,6 +438,59 @@ def _check_pair(project_id: str, seed_doc: dict, other_doc: dict,
         return {"found": None, "failed": True, "reason": "error"}
 
 
+_HAS_NUMBER = re.compile(r"\d")
+
+
+def _shortlist(project_id: str, seeds: List[dict], other_id: str) -> dict:
+    """
+    Choose which seed passages are worth an AI check.
+
+    Every seed is matched with its closest passage in the other document using the local
+    models only (no AI-service calls). Seeds with no real counterpart are dropped; the rest
+    are ranked by how closely the two passages match, with a small bonus when both state
+    numbers. Two seeds that land on the same counterpart would be the same comparison twice,
+    so only the better one is kept. The best SEEDS_PER_PAIR are returned, each with its match.
+
+    Returns {"seeds": [...], "failed": n, "looked_at": n}. `failed` counts passages that could
+    not be matched because of an error, so the scan can report itself as incomplete.
+    """
+    if len(seeds) <= SEEDS_PER_PAIR:
+        return {"seeds": seeds, "failed": 0, "looked_at": len(seeds)}
+
+    allowed = _doc_chunk_ids(other_id)
+
+    def match(seed):
+        try:
+            return seed, _best_counterpart(project_id, seed["text"], other_id, allowed), False
+        except Exception as e:
+            logger.warning(f"[contradictions] could not match a passage: {e}")
+            return seed, None, True
+
+    with ThreadPoolExecutor(max_workers=SHORTLIST_WORKERS) as pool:
+        results = list(pool.map(match, seeds))
+
+    best_per_counterpart: dict = {}
+    failed = 0
+    for seed, m, err in results:
+        if err:
+            failed += 1
+            continue
+        if not m:
+            continue
+        rank = m["score"]
+        if _HAS_NUMBER.search(seed["text"]) and _HAS_NUMBER.search(m["text"]):
+            rank += NUMBER_BONUS
+        key = m.get("chunk_id") or m["text"]
+        if key not in best_per_counterpart or rank > best_per_counterpart[key][0]:
+            best_per_counterpart[key] = (rank, {**seed, "match": m})
+
+    ranked = sorted(best_per_counterpart.values(), key=lambda x: x[0], reverse=True)
+    chosen = [s for _, s in ranked[:SEEDS_PER_PAIR]]
+    logger.info(f"[contradictions] matched {len(seeds)} passages locally, "
+                f"{len(ranked)} have a real counterpart, checking the best {len(chosen)}")
+    return {"seeds": chosen, "failed": failed, "looked_at": len(seeds)}
+
+
 def _summarise_reason(reasons: set) -> str:
     """The most useful single reason for an incomplete scan ('' when complete)."""
     for r in ("rate_limit_daily", "rate_limit", "error"):
@@ -438,10 +515,16 @@ def compare_pairs(state: ContradictionState) -> ContradictionState:
         )
         seed_doc, other_doc = docs[seed_id], docs[other_id]
 
+        picked = _shortlist(project_id, seed_doc["seeds"], other_id)
+        if picked["failed"]:
+            total += picked["failed"]
+            failed += picked["failed"]
+            reasons.add("error")
+
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
             results = list(pool.map(
                 lambda sd: _check_pair(project_id, seed_doc, other_doc, sd, other_id, stop),
-                seed_doc["seeds"],
+                picked["seeds"],
             ))
 
         seen_topics = set()
