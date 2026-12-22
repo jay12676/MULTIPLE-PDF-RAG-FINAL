@@ -139,5 +139,19 @@ class ProjectNameRuleTests(unittest.TestCase):
                 self.assertTrue(backend_rule.fullmatch(name), (raw, name))
 
 
+
+class NotFoundNoticeTests(unittest.TestCase):
+    def test_notice(self):
+        from formatting import not_found_notice
+        self.assertEqual(not_found_notice({"verdict": "supported"}), "")
+        self.assertEqual(not_found_notice(None), "")
+        plain = not_found_notice({"verdict": "not_found"})
+        self.assertIn("don't seem to answer", plain)
+        self.assertNotIn("Use these PDFs", plain)
+        scoped = not_found_notice({"verdict": "not_found"}, ["a.pdf", "b.pdf"])
+        self.assertIn("a.pdf, b.pdf", scoped)
+        self.assertIn("Use these PDFs", scoped)
+
+
 if __name__ == "__main__":
     unittest.main()

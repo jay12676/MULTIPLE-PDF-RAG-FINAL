@@ -56,6 +56,19 @@ _COMPARISON = re.compile(
     re.I,
 )
 
+# The model was told to open with "The documents do not cover this." when the evidence
+# does not answer the question; also accept the usual ways of saying the same.
+_SAYS_MISSING = re.compile(
+    r"^\W*(?:(?:the\s+)?(?:provided\s+|available\s+|given\s+)?"
+    r"(?:documents?|evidence|pdfs?|sources?|passages?|files?)\s+(?:do|does)\s*(?:not|n't)\s+"
+    r"(?:cover|contain|answer|mention|discuss|address|include|provide|say)"
+    r"|i\s+(?:could\s*(?:not|n't)|cannot|can't|did\s*(?:not|n't))\s+find"
+    r"|there\s+is\s+no\s+(?:information|mention|evidence))",
+    re.I,
+)
+NOT_FOUND_SHARE = 1 / 3     # fewer than this share of statements backed -> "not in your PDFs"
+NOT_FOUND_CAP = 0.2         # the confidence of an answer the PDFs do not give
+
 MIN_WORDS = 4          # shorter pieces ("Key differences", "Aspect") are labels, not claims
 CITED_OVERLAP = 0.5    # share of a statement's words that must appear in its cited passages
 UNCITED_OVERLAP = 0.6  # stricter when the statement names no source
@@ -67,6 +80,21 @@ RERANK_BACKED = 0.0    # cross-encoder score above which a passage clearly backs
 def normalize_citations(text: str) -> str:
     """Rewrite 【2】 / 【2, 3】 / 【2†L4-L9】 as [2] / [2, 3] so they are recognised everywhere."""
     return _ODD_CITE.sub(lambda m: "[" + re.sub(r"\s*[,，]\s*", ", ", m.group(1)) + "]", text or "")
+
+
+def says_not_found(answer: str) -> bool:
+    """Does the answer itself open by saying the documents do not cover the question?"""
+    first = _clean((answer or "").strip().split("\n", 1)[0])
+    return bool(_SAYS_MISSING.search(first))
+
+
+def support_verdict(answer: str, claims: int, backed: int) -> str:
+    """'not_found' when the PDFs do not give this answer, otherwise 'supported'."""
+    if says_not_found(answer):
+        return "not_found"
+    if claims == 0:
+        return "supported" if _cited(answer or "") else "not_found"
+    return "not_found" if backed / claims < NOT_FOUND_SHARE else "supported"
 
 
 def is_comparison(question: str) -> bool:
@@ -210,6 +238,10 @@ def assess_answer(
         score = 0.6 * backed_share + 0.2 * (used / len(chosen_groups)) + 0.2 * search_match
     else:
         score = 0.75 * backed_share + 0.25 * search_match
+
+    detail["verdict"] = support_verdict(answer, len(claims), backed)
+    if detail["verdict"] == "not_found":
+        score = min(score, NOT_FOUND_CAP)
 
     confidence = round(max(0.05, min(0.99, score)), 2)
     logger.info(f"[answer_check] {backed}/{len(claims)} backed, detail={detail} -> {confidence}")

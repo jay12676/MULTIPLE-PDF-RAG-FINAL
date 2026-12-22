@@ -358,6 +358,19 @@ def project_label(project_id: str, info=None) -> str:
     return " · ".join(parts)
 
 
+def not_found_notice(detail, scope=None) -> str:
+    """Warning shown above an answer the PDFs do not back ('' when the answer is supported)."""
+    if not detail or detail.get("verdict") != "not_found":
+        return ""
+    text = ("Your PDFs don't seem to answer this question. Anything below is only the closest "
+            "related information, so don't rely on it as the answer.")
+    names = [str(n) for n in (scope or []) if n]
+    if names:
+        text += (f" You asked only {', '.join(short_name(n, 30) for n in names)}: tick all PDFs in "
+                 f"\"Use these PDFs\" and ask again to search everything.")
+    return text
+
+
 def unique_document_count(docs) -> int:
     """Distinct files: identical copies (same fingerprint) count once."""
     return len({d.get("content_hash") or d.get("filename") for d in docs})

@@ -16,7 +16,8 @@ _llm = ChatGroq(
 _SYSTEM = """You are a precise document analysis assistant who explains things clearly to a reader who has NOT read the documents.
 - Answer ONLY from the provided evidence — do not use outside knowledge.
 - Cite every factual claim using [number] notation matching the evidence list.
-- If the evidence does not fully answer the question, clearly state what is missing.
+- If the evidence does not answer the question at all, begin your answer with exactly "The documents do not cover this." and then briefly say what related information they do contain (with citations). Never fill the gap with outside knowledge.
+- If the evidence answers only part of the question, answer that part and clearly state what is missing.
 
 How to write the answer:
 - Start with a direct answer in one or two plain sentences.

@@ -6,7 +6,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from api_client import api
-from formatting import (chat_label, clean_project_name, confidence_note, project_label, duplicate_notice, format_answer, scan_notice,
+from formatting import (chat_label, clean_project_name, confidence_note, not_found_notice, project_label, duplicate_notice, format_answer, scan_notice,
                         scan_summary, scope_caption, scope_labels, short_name, trim_partial,
                         unique_document_count)
 
@@ -777,6 +777,18 @@ with tab_chat:
                 # ── Assistant reply ───────────────────────────────────────────
                 else:
                     clean_text = format_answer(msg["content"])
+                    _missing = not_found_notice((msg.get("meta") or {}).get("confidence_detail"),
+                                                msg.get("scope"))
+                    if _missing:
+                        st.markdown(
+                            f'<div style="background:#1A1000;border:1px solid #7C4A00;'
+                            f'border-left:4px solid #FBBF24;border-radius:8px;padding:10px 14px;'
+                            f'margin:6px 0;max-width:85%;">'
+                            f'<div style="color:#FBBF24;font-weight:700;margin-bottom:3px;">'
+                            f'🔎 I couldn\'t find this in your documents</div>'
+                            f'<div style="color:#A0AEC0;font-size:0.84rem;">{esc(_missing)}</div></div>',
+                            unsafe_allow_html=True,
+                        )
                     st.markdown(
                         f'<div class="assistant-bubble">{clean_text}</div>',
                         unsafe_allow_html=True,

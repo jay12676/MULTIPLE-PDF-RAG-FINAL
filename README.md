@@ -909,9 +909,9 @@ DocuMind/
 │   ├── test_scoped_features.py       # 8 tests: "Use these PDFs" in contradictions, gaps, questions, insights, timeline, brief
 │   ├── test_projects.py              # 2 tests: the project list (counts, newest first)
 │   ├── test_chat_history.py          # 12 tests: saving, reopening, continuing and deleting chats
-│   ├── test_answer_check.py          # 23 tests: confidence = how well the PDFs back the answer
+│   ├── test_answer_check.py          # 28 tests: confidence = how well the PDFs back the answer
 │   ├── test_doc_scope.py             # 24 tests: ask-about-chosen-documents + duplicate uploads
-│   ├── test_scope_frontend.py        # 15 tests: duplicate notice, picker labels, confidence line, chat and project labels, citation style, name rule, requests
+│   ├── test_scope_frontend.py        # 16 tests: duplicate notice, picker labels, confidence line, not-found warning, chat and project labels, citation style, name rule, requests
 │   ├── test_index_reliability.py     # 16 tests: index consistency + keyword tokenizer
 │   ├── test_answer_format.py         # 40 tests: how answers are rendered in the chat (lists, tables, maths)
 │   ├── test_doc_year.py              # 17 tests: how a document's year is detected
@@ -1215,7 +1215,7 @@ docker compose exec -T backend python -W ignore - < tests/test_answer_check.py
 ```
 
 The answer renderer (40 tests), the stream reader (6), the year detector (17), the
-timeline sampler (13) and the picker/duplicate/confidence/chat/project helpers (15) need nothing but Python, so run them from the project folder:
+timeline sampler (13) and the picker/duplicate/confidence/chat/project helpers (16) need nothing but Python, so run them from the project folder:
 
 ```bash
 python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year tests.test_doc_sampling tests.test_scope_frontend -v
@@ -1250,6 +1250,11 @@ python -m unittest tests.test_answer_format tests.test_stream_client tests.test_
   always compares every pair of PDFs; the tab then shows only the pairs among the chosen ones.
   Gaps, questions and insights made for chosen PDFs are shown but not saved, so the project's
   saved all-PDF results stay as they were.
+- **"I couldn't find this in your documents".** An answer is marked not found when the model
+  opens with "The documents do not cover this." (it is told to, instead of using outside
+  knowledge) or when fewer than a third of its statements are backed by the PDFs. The chat then
+  shows a warning above it (suggesting all PDFs if only some were chosen) and the confidence is
+  capped at 20%. The answer is still shown, because the related passages can be useful.
 - **The chosen-PDFs part of the confidence applies to comparison questions only** ("difference",
   "compare", "both", "vs"...). "What is X?" may rightly be answered from one PDF.
 

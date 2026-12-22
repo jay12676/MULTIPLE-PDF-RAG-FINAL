@@ -156,6 +156,45 @@ class ComparisonOnlyTests(unittest.TestCase):
         self.assertGreater(plain, compared)
 
 
+class NotFoundTests(unittest.TestCase):
+    def test_model_admission_is_recognised(self):
+        for a in ("The documents do not cover this. They do discuss XGBoost [1].",
+                  "**The provided documents do not mention** the capital of France.",
+                  "I couldn't find any information about that.",
+                  "There is no information about salaries in the evidence."):
+            self.assertTrue(ac.says_not_found(a), a)
+        for a in ("XGBoost reached 0.71 [1]. The documents do not cover TGN tuning.",   # partial, later
+                  "LPCMCI is a causal discovery method [2]."):
+            self.assertFalse(ac.says_not_found(a), a)
+
+    def test_admission_caps_confidence_even_if_related_facts_are_backed(self):
+        ans = ("The documents do not cover this.\n"
+               "They do report that XGBoost reached an F1 score of 0.71 on the unseen test period [1].")
+        with _no_rerank():
+            conf, d = ac.assess_answer(ans, CHUNKS, 0.9)
+        self.assertEqual(d["verdict"], "not_found")
+        self.assertLessEqual(conf, ac.NOT_FOUND_CAP)
+
+    def test_mostly_unbacked_answer_is_not_found(self):
+        ans = ("The capital of France is Paris and it has many museums [1].\n"
+               "Paris hosted the summer Olympic games in the year 2024 [2].\n"
+               "XGBoost reached an F1 score of 0.71 on the unseen test period [1].\n"
+               "The Eiffel tower was finished in 1889 for the world fair [2].")
+        with _no_rerank():
+            conf, d = ac.assess_answer(ans, CHUNKS, 0.5)
+        self.assertEqual((d["backed"], d["claims"], d["verdict"]), (1, 4, "not_found"))
+        self.assertLessEqual(conf, ac.NOT_FOUND_CAP)
+
+    def test_backed_answer_is_supported(self):
+        with _no_rerank():
+            _, d = ac.assess_answer(ScoreTests.GOOD, CHUNKS, 0.5)
+        self.assertEqual(d["verdict"], "supported")
+
+    def test_short_answer_without_claims(self):
+        self.assertEqual(ac.support_verdict("Yes [1].", 0, 0), "supported")
+        self.assertEqual(ac.support_verdict("Hello!", 0, 0), "not_found")
+
+
 class FormatterTests(unittest.TestCase):
     def test_formatter_returns_normalised_answer(self):
         from app.reasoning.nodes import formatter_node as fn
