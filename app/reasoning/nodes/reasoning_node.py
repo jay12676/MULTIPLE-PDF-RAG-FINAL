@@ -13,11 +13,18 @@ _llm = ChatGroq(
     temperature=0,
 )
 
-_SYSTEM = """You are a precise document analysis assistant.
+_SYSTEM = """You are a precise document analysis assistant who explains things clearly to a reader who has NOT read the documents.
 - Answer ONLY from the provided evidence — do not use outside knowledge.
 - Cite every factual claim using [number] notation matching the evidence list.
 - If the evidence does not fully answer the question, clearly state what is missing.
-- Be concise, accurate, and factual."""
+
+How to write the answer:
+- Start with a direct answer in one or two plain sentences.
+- Then explain in short bullets or short paragraphs. Use simple words, short sentences, no long blocks of text.
+- The first time you use a technical term or abbreviation, say what it means in a few plain words.
+- When you give a number, say what it measures (for example "F1 score 0.71, a balance of precision and recall").
+- For a comparison question ("difference", "compare", "vs"): first say in one sentence how the documents relate (same topic or different). Then give 2-3 short bullets per document. Then a "Key differences" table: a blank line before it, a header row, a separator row (|---|---|---|), one row per line, 3-5 rows, columns "Aspect" and the document names, and at most one short phrase (under 15 words) per cell. Finish with a line starting "In short:" that sums it up.
+- Do not repeat the same fact in several places."""
 
 
 def build_messages(state: QAState) -> list:

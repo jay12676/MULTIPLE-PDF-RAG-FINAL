@@ -122,6 +122,33 @@ _OL_OPEN = '<ol style="margin:4px 0 6px 0;padding-left:22px;"{start}>'
 _LI_OPEN = '<li style="margin:2px 0;">'
 
 
+_TABLE_SEP = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
+_TD = 'style="border:1px solid #2D3748;padding:6px 10px;vertical-align:top;text-align:left;"'
+
+
+def _is_table_line(line: str) -> bool:
+    s = line.strip()
+    return s.startswith("|") and s.count("|") >= 2
+
+
+def _table_html(rows: list) -> str:
+    """Markdown table lines -> an HTML table (first row is the header when a --- row follows it)."""
+    cells = [[c.strip() for c in r.strip().strip("|").split("|")] for r in rows]
+    has_header = len(rows) > 1 and bool(_TABLE_SEP.match(rows[1]))
+    body = [c for i, c in enumerate(cells) if not (_TABLE_SEP.match(rows[i]) and i > 0)]
+    width = max(len(r) for r in body)
+    parts = ['<table style="border-collapse:collapse;margin:8px 0 10px 0;width:100%;font-size:0.92em;">']
+    for n, row in enumerate(body):
+        row = row + [""] * (width - len(row))
+        if n == 0 and has_header:
+            parts.append("<tr>" + "".join(
+                f'<th {_TD[:-1]}background:#1A2535;color:#00D4FF;">{_inline(c)}</th>' for c in row) + "</tr>")
+        else:
+            parts.append("<tr>" + "".join(f"<td {_TD}>{_inline(c)}</td>" for c in row) + "</tr>")
+    parts.append("</table>")
+    return "".join(parts)
+
+
 def format_answer(text: str) -> str:
     """Escaped, lightly-formatted HTML for one answer. Never raises on odd input."""
     if not text:
@@ -155,8 +182,20 @@ def format_answer(text: str) -> str:
     def _close_all():
         _close_to(-1)
 
+    table: list = []                     # consecutive "| a | b |" lines -> one table
+
+    def _flush_table():
+        if table:
+            html_parts.append(_table_html(table))
+            table.clear()
+
     for raw in out.split("\n"):
         line = raw.rstrip()
+        if _is_table_line(line):
+            _flush_para(); _close_all()
+            table.append(line)
+            continue
+        _flush_table()
         if not line.strip():
             _flush_para()
             _close_all()
@@ -196,6 +235,7 @@ def format_answer(text: str) -> str:
             _close_all()
             para.append(line.strip())
 
+    _flush_table()
     _flush_para()
     _close_all()
 

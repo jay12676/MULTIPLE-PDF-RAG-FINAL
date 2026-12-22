@@ -904,7 +904,7 @@ DocuMind/
 │   ├── test_doc_scope.py             # 24 tests: ask-about-chosen-documents + duplicate uploads
 │   ├── test_scope_frontend.py        # 6 tests: duplicate notice, picker labels, request body
 │   ├── test_index_reliability.py     # 16 tests: index consistency + keyword tokenizer
-│   ├── test_answer_format.py         # 36 tests: how answers are rendered in the chat
+│   ├── test_answer_format.py         # 40 tests: how answers are rendered in the chat (lists, tables, maths)
 │   ├── test_doc_year.py              # 17 tests: how a document's year is detected
 │   ├── test_streaming.py             # 7 tests: the live /query stream (order, errors, saving)
 │   ├── test_stream_client.py         # 6 tests: the frontend's stream reader
@@ -1196,7 +1196,7 @@ docker compose exec -T backend python -W ignore - < tests/test_contradiction_rel
 docker compose exec -T backend python -W ignore - < tests/test_doc_scope.py
 ```
 
-The answer renderer (36 tests), the stream reader (6), the year detector (17), the
+The answer renderer (40 tests), the stream reader (6), the year detector (17), the
 timeline sampler (13) and the picker/duplicate helpers (6) need nothing but Python, so run them from the project folder:
 
 ```bash

@@ -245,3 +245,31 @@ class ScanNoticeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TableTests(unittest.TestCase):
+    MD = ("Intro line.\n\n| Aspect | A | B |\n|---|---|---|\n| Focus | fraud [1] | graphs |\n"
+          "| Result | F1 0.71 | n/a |\n\nIn short: different.")
+
+    def test_table_is_rendered_not_raw_pipes(self):
+        from frontend.formatting import format_answer
+        out = format_answer(self.MD)
+        self.assertEqual(out.count("<tr>"), 3)          # header + 2 rows, separator dropped
+        self.assertIn("<th", out); self.assertIn("<td", out)
+        self.assertNotIn("|---", out); self.assertNotIn("| Aspect", out)
+        self.assertIn("Intro line.", out); self.assertIn("In short: different.", out)
+        self.assertIn("<sup", out)                       # citation inside a cell still works
+
+    def test_table_without_separator_and_uneven_rows(self):
+        from frontend.formatting import format_answer
+        out = format_answer("| a | b |\n| c |")
+        self.assertEqual(out.count("<tr>"), 2); self.assertEqual(out.count("<td"), 4)
+
+    def test_cells_are_escaped(self):
+        from frontend.formatting import format_answer
+        out = format_answer("| x |\n|---|\n| <script>alert(1)</script> |")
+        self.assertNotIn("<script>", out)
+
+    def test_single_pipe_in_prose_is_not_a_table(self):
+        from frontend.formatting import format_answer
+        self.assertNotIn("<table", format_answer("Use a | b to mean or."))
