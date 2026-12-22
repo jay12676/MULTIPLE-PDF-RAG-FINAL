@@ -30,6 +30,9 @@ class Document(Base):
     # SHA-256 of the uploaded file: the same PDF uploaded twice is recognised by it,
     # whatever the file is called ("report.pdf" and "report (1).pdf").
     content_hash = Column(String, index=True)
+    # Tables and figures read into chunks of their own? NULL = not yet (older upload),
+    # "done" = yes. Older uploads can be read later from the sidebar ("Read tables & charts").
+    visuals      = Column(String)
 
     # queued | processing | indexed | failed
     status      = Column(String, default="queued")
@@ -61,6 +64,8 @@ class Chunk(Base):
     section     = Column(String, default="main")
     text        = Column(Text, nullable=False)
     word_count  = Column(Integer, default=0)
+    # "x0,y0,x1,y1" in PDF points, for a table or figure chunk: the region a citation outlines
+    bbox        = Column(String)
 
     # Position of this chunk inside its project's FAISS index
     # Needed to map FAISS search results back to chunk text

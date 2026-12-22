@@ -31,7 +31,8 @@ def get_db():
 # Columns added after the first release. create_all() only creates MISSING TABLES, so a
 # database made by an older version needs these added by hand (existing rows get NULL).
 _ADDED_COLUMNS = {
-    "documents": [("content_hash", "VARCHAR")],
+    "documents": [("content_hash", "VARCHAR"), ("visuals", "VARCHAR")],
+    "chunks":    [("bbox", "VARCHAR")],
 }
 _ADDED_INDEXES = [
     ("ix_documents_content_hash", "documents", "content_hash"),

@@ -5,6 +5,8 @@
 data/uploads/
 data/indexes/
 data/db/
+# Quality check: test questions and reports quote your own PDFs
+data/eval/
 
 # Logs
 logs/

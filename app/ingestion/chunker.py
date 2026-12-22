@@ -1,7 +1,7 @@
 import re
 import uuid
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from app.ingestion.pdf_parser import ParsedPage
 from app.config import settings
@@ -16,6 +16,7 @@ class Chunk:
     section: str
     text: str
     word_count: int
+    bbox: Optional[str] = None   # "x0,y0,x1,y1" of a table / figure on its page
 
 
 # Common academic / professional section headings
@@ -76,7 +77,28 @@ class Chunker:
         chunks += self._level3_paragraphs(doc_id, page_texts, sections)
         # Level 4 (sentence chunks) skipped — too many chunks for large books,
         # level 3 paragraph chunks are sufficient for retrieval quality.
+        chunks += self.visual_chunks(doc_id, [v for p in pages for v in getattr(p, "visuals", [])])
 
+        return chunks
+
+    MIN_VISUAL_WORDS = 4
+
+    def visual_chunks(self, doc_id: str, visuals: list) -> List[Chunk]:
+        """
+        One level-3 chunk per table part / described figure (app/ingestion/visuals.py).
+        Kept whole (a Markdown table must not be cut mid-row) and tagged with the region,
+        so a citation can outline the table or figure on the page.
+        """
+        chunks = []
+        for v in visuals:
+            if v.kind == "figure" and not (v.text or v.caption):
+                continue                      # not described (yet): nothing to search
+            text = v.chunk_text()
+            if len(text.split()) < self.MIN_VISUAL_WORDS:
+                continue
+            chunk = self._make_chunk(doc_id, v.page_number, 3, v.kind, text)
+            chunk.bbox = v.bbox_str
+            chunks.append(chunk)
         return chunks
 
     # ------------------------------------------------------------------

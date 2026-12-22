@@ -2,7 +2,7 @@ import json
 import os
 from datetime import datetime
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 
 from app.storage.db import SessionLocal
 from app.storage import models
@@ -77,6 +77,7 @@ def list_documents(project_id: str):
                 "status":       d.status,
                 "upload_date":  d.upload_date.isoformat() if d.upload_date else None,
                 "content_hash": d.content_hash,
+                "visuals":      d.visuals,          # None (not read yet) | running | done
                 "duplicate_of": _copy_of(d),
             }
             for d in docs
@@ -120,5 +121,102 @@ def delete_document(doc_id: str):
             os.remove(file_path)
 
         return {"status": "deleted", "doc_id": doc_id}
+    finally:
+        db.close()
+
+
+# ── Page view: the cited sentence highlighted in the real PDF page ───────────
+
+def _page_image(doc: "models.Document", page: int, quote: str, bbox, zoom: float) -> Response:
+    from app.retrieval.page_view import render_page_view
+    if not doc.file_path or not os.path.exists(doc.file_path):
+        raise HTTPException(status_code=404, detail="The PDF file is no longer on disk")
+    try:
+        view = render_page_view(doc.file_path, page, quote=quote, bbox=bbox, zoom=zoom)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return Response(
+        content=view.png,
+        media_type="image/png",
+        headers={
+            "X-Page":      str(view.page_number),     # may be the next page if the quote ran on
+            "X-Highlight": view.mode,                 # text | region | none
+            "X-Coverage":  f"{view.coverage:.2f}",
+            "X-Note":      view.note,
+            "Cache-Control": "private, max-age=600",
+        },
+    )
+
+
+@router.get("/chunks/{chunk_id}/page-image")
+def chunk_page_image(chunk_id: str, quote: str = "", zoom: float = 1.5):
+    """
+    The page a citation comes from, as a PNG, with the quoted sentence highlighted.
+    For a table or figure chunk the whole region is outlined instead.
+    """
+    db = SessionLocal()
+    try:
+        chunk = db.query(models.Chunk).filter_by(chunk_id=chunk_id).first()
+        if not chunk:
+            raise HTTPException(status_code=404, detail="Source not found (was the PDF deleted?)")
+        doc = db.query(models.Document).filter_by(doc_id=chunk.doc_id).first()
+        if not doc:
+            raise HTTPException(status_code=404, detail="Document not found")
+        bbox = getattr(chunk, "bbox", None)
+        # Without a quote, highlight the start of the chunk itself
+        return _page_image(doc, chunk.page_number, quote or ("" if bbox else chunk.text[:600]), bbox, zoom)
+    finally:
+        db.close()
+
+
+@router.get("/documents/{doc_id}/page-image")
+def document_page_image(doc_id: str, page: int, quote: str = "", zoom: float = 1.5):
+    """Any page of a document as a PNG, with `quote` highlighted if given (contradiction cards)."""
+    db = SessionLocal()
+    try:
+        doc = db.query(models.Document).filter_by(doc_id=doc_id).first()
+        if not doc:
+            raise HTTPException(status_code=404, detail="Document not found")
+        return _page_image(doc, page, quote, None, zoom)
+    finally:
+        db.close()
+
+
+@router.post("/documents/{doc_id}/visuals")
+def read_document_visuals(doc_id: str, redo: bool = False):
+    """
+    Read the tables and figures of a document uploaded before this feature existed
+    (new uploads do it automatically). `redo=true` throws away what was read before and
+    reads them again. Runs in the background; poll GET /jobs/{job_id}.
+    """
+    from app.workers.tasks import read_visuals_task
+    db = SessionLocal()
+    try:
+        doc = db.query(models.Document).filter_by(doc_id=doc_id).first()
+        if not doc:
+            raise HTTPException(status_code=404, detail="Document not found")
+        if doc.status != "indexed":
+            raise HTTPException(status_code=409, detail="The document is not indexed yet")
+        if doc.visuals == "running" and not redo:
+            return {"status": "running", "doc_id": doc_id}      # redo=true restarts a stuck one
+        if doc.visuals == "done" and not redo:
+            return {"status": "done", "doc_id": doc_id}
+        if redo:
+            with project_lock(doc.project_id):
+                db.query(models.Chunk).filter(
+                    models.Chunk.doc_id == doc_id, models.Chunk.section.in_(["table", "figure"])
+                ).delete(synchronize_session=False)
+                doc.visuals = None
+                db.commit()
+                rebuild_project_indexes(db, doc.project_id)     # stored vectors reused, no re-embedding
+        doc.visuals = "running"
+        db.commit()
+        try:
+            task = read_visuals_task.delay(doc_id)
+        except Exception:
+            doc.visuals = None
+            db.commit()
+            raise
+        return {"status": "queued", "doc_id": doc_id, "job_id": task.id}
     finally:
         db.close()

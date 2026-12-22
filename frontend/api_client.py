@@ -87,6 +87,81 @@ class APIClient:
             return {"status": "error", "error": _error_detail(resp)}
         return _safe_json(resp, {"status": "deleted"})
 
+    # ── Page view (cited sentence highlighted in the PDF) ───────────────
+
+    def get_page_image(self, chunk_id: str = "", quote: str = "", doc_id: str = "",
+                       page: int = 0, zoom: float = 1.5) -> dict:
+        """
+        The PDF page behind a citation (chunk_id) or any page of a document (doc_id + page),
+        as PNG bytes with the quote highlighted. Returns {"png", "page", "mode", "coverage",
+        "note"} or {"error"}.
+        """
+        params = {"quote": (quote or "")[:2000], "zoom": zoom}
+        if chunk_id:
+            url = f"{self.base_url}/chunks/{chunk_id}/page-image"
+        else:
+            url = f"{self.base_url}/documents/{doc_id}/page-image"
+            params["page"] = page
+        try:
+            resp = requests.get(url, params=params, timeout=30)
+        except requests.RequestException as e:
+            return {"error": str(e)}
+        if not resp.ok:
+            return {"error": _error_detail(resp)}
+        h = resp.headers
+        try:
+            coverage = float(h.get("X-Coverage", "0"))
+        except ValueError:
+            coverage = 0.0
+        return {"png": resp.content, "page": int(h.get("X-Page", page or 0) or 0),
+                "mode": h.get("X-Highlight", "none"), "coverage": coverage,
+                "note": h.get("X-Note", "")}
+
+    def read_visuals(self, doc_id: str, redo: bool = False) -> dict:
+        """Start reading the tables & figures of an older upload (redo: read them again).
+        Returns {"job_id"} or {"error"}."""
+        try:
+            resp = requests.post(f"{self.base_url}/documents/{doc_id}/visuals",
+                                 params={"redo": "true"} if redo else None, timeout=60)
+        except requests.RequestException as e:
+            return {"error": str(e)}
+        if not resp.ok:
+            return {"error": _error_detail(resp)}
+        return _safe_json(resp, {})
+
+    # ── Quality check ───────────────────────────────────────────────────
+
+    def get_eval_report(self, project_id: str) -> dict:
+        try:
+            resp = requests.get(f"{self.base_url}/eval/report", params={"project_id": project_id}, timeout=15)
+        except requests.RequestException:
+            return {"latest": None}
+        return _safe_json(resp, {"latest": None}) if resp.ok else {"latest": None}
+
+    def get_eval_questions(self, project_id: str) -> dict:
+        try:
+            resp = requests.get(f"{self.base_url}/eval/questions", params={"project_id": project_id}, timeout=15)
+        except requests.RequestException:
+            return {"questions": []}
+        return _safe_json(resp, {"questions": []}) if resp.ok else {"questions": []}
+
+    def create_eval_questions(self, project_id: str, per_doc: int = 4) -> dict:
+        try:
+            resp = requests.post(f"{self.base_url}/eval/questions",
+                                 params={"project_id": project_id, "per_doc": per_doc}, timeout=15)
+        except requests.RequestException as e:
+            return {"error": str(e)}
+        return _safe_json(resp, {}) if resp.ok else {"error": _error_detail(resp)}
+
+    def run_eval(self, project_id: str, answers: bool = False) -> dict:
+        try:
+            resp = requests.post(f"{self.base_url}/eval/run",
+                                 params={"project_id": project_id, "answers": str(bool(answers)).lower()},
+                                 timeout=15)
+        except requests.RequestException as e:
+            return {"error": str(e)}
+        return _safe_json(resp, {}) if resp.ok else {"error": _error_detail(resp)}
+
     def get_source_guide(self, doc_id: str) -> dict:
         try:
             resp = requests.get(

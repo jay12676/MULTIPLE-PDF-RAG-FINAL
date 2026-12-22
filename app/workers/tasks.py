@@ -7,6 +7,7 @@ from langchain_groq import ChatGroq
 from app.workers.celery_app import celery_app
 from app.ingestion.pdf_parser import PDFParser
 from app.ingestion.chunker import Chunker
+from app.ingestion.visuals import describe_figures, find_visuals
 from app.ingestion.embedder import embedder
 from app.storage.vector_store import vector_store
 from app.storage.bm25_store import bm25_store
@@ -80,6 +81,7 @@ def ingest_pdf(self, doc_id: str, pdf_path: str, project_id: str):
         pages = list(parser.parse(pdf_path))
         doc.page_count = len(pages)
         db.commit()
+
         _progress(self, 35, "chunking")
 
         # ── 3. Chunk into levels ──────────────────────────────────────────
@@ -135,9 +137,12 @@ def ingest_pdf(self, doc_id: str, pdf_path: str, project_id: str):
                             text        = chunk.text,
                             word_count  = chunk.word_count,
                             faiss_idx   = faiss_idx,
+                            bbox        = chunk.bbox,
                         )
                     )
                 doc.status = "indexed"
+                # tables & figures are read next, in the background (read_visuals)
+                doc.visuals = "running"
                 db.commit()
             except Exception:
                 db.rollback()
@@ -167,6 +172,10 @@ def ingest_pdf(self, doc_id: str, pdf_path: str, project_id: str):
             args=[doc_id, chunk_data],
             countdown=1,          # start 1s after this task finishes
         )
+
+        # 8a2. Tables & figures (the image model allows only a few pictures a minute,
+        #      so this runs after indexing; the text is already searchable meanwhile)
+        read_visuals_task.apply_async(args=[doc_id], countdown=2)
 
         # 8b. Knowledge gaps (moderate — ~15–30s)
         run_gaps_task.apply_async(
@@ -333,6 +342,158 @@ def run_contradictions_task(self, project_id: str):
             self.retry(exc=exc)
         except Exception:
             pass
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# TABLES & FIGURES for a document uploaded before they were read
+# ════════════════════════════════════════════════════════════════════════════
+
+def _describe_visuals(task, pdf_path: str, found: list, filename: str) -> list:
+    """Describe the figures (image model, else OCR); tables pass through. Never raises."""
+    def on_progress(done, total):
+        if task is not None and total:
+            _progress(task, 30 + int(50 * done / total), f"reading figures ({done} of {total})")
+
+    try:
+        return describe_figures(pdf_path, found, filename, on_progress)
+    except Exception as e:
+        logger.warning(f"[visuals] describing figures failed, keeping tables only: {e}")
+        return [v for v in found if v.kind == "table"]
+
+
+@celery_app.task(bind=True, name="read_visuals")
+def read_visuals_task(self, doc_id: str):
+    """
+    Read the tables and figures of an already-indexed document and add them as new chunks.
+    The document's text chunks are not touched; nothing is re-embedded except the new chunks.
+    """
+    import fitz
+    db = SessionLocal()
+    try:
+        doc = db.query(models.Document).filter_by(doc_id=doc_id).first()
+        if not doc or doc.status != "indexed":
+            return {"status": "skipped", "reason": "document not indexed"}
+        if doc.visuals == "done":
+            return {"status": "done", "doc_id": doc_id, "added": 0, "already": True}
+        project_id, pdf_path, filename = doc.project_id, doc.file_path, doc.filename
+
+        # An identical copy whose tables & figures were already read: reuse them (no AI)
+        original = None
+        if doc.content_hash:
+            original = (db.query(models.Document)
+                        .filter(models.Document.project_id == project_id,
+                                models.Document.content_hash == doc.content_hash,
+                                models.Document.doc_id != doc_id,
+                                models.Document.visuals == "done")
+                        .first())
+        found = []
+        if original is not None:
+            from app.ingestion.visuals import VisualItem
+            for c in (db.query(models.Chunk)
+                      .filter(models.Chunk.doc_id == original.doc_id,
+                              models.Chunk.section.in_(["table", "figure"])).all()):
+                bbox = tuple(float(v) for v in (c.bbox or "0,0,0,0").split(","))
+                found.append(VisualItem(c.page_number, c.section, bbox, text=c.text, source="copy"))
+            logger.info(f"[read_visuals] {filename}: same file as {original.filename}, "
+                        f"reusing its {len(found)} table/figure chunk(s)")
+        _progress(self, 5, "finding tables & figures")
+        pdf = fitz.open(pdf_path) if original is None else None
+        try:
+            for i, page in enumerate(pdf or []):
+                scanned = len(page.get_text("text").strip()) < PDFParser.MIN_CHARS_FOR_DIGITAL
+                found.extend(find_visuals(page, i + 1, is_scanned=scanned))
+                if i % 25 == 0:
+                    _progress(self, 5 + int(25 * i / max(1, len(pdf))), "finding tables & figures")
+        finally:
+            if pdf is not None:
+                pdf.close()
+
+        _progress(self, 30, "reading tables & figures")
+        if original is None:
+            chunks = Chunker().visual_chunks(doc_id, _describe_visuals(self, pdf_path, found, filename))
+        else:
+            chunks = []
+            for v in found:                      # copied chunks already hold their final text
+                c = Chunker()._make_chunk(doc_id, v.page_number, 3, v.kind, v.text)
+                c.bbox = v.bbox_str
+                chunks.append(c)
+
+        _progress(self, 82, "embedding")
+        texts = [c.text for c in chunks]
+        ids = [c.chunk_id for c in chunks]
+        embeddings = embedder.embed_texts(texts) if chunks else None
+
+        with project_lock(project_id):
+            doc = db.query(models.Document).filter_by(doc_id=doc_id).first()
+            if not doc:
+                return {"status": "cancelled", "doc_id": doc_id}
+            try:
+                if chunks:
+                    positions = vector_store.add_batch(project_id, embeddings, ids)
+                    vector_store.flush(project_id)
+                    bm25_store.add(project_id, texts, ids)
+                    for chunk, faiss_idx in zip(chunks, positions):
+                        db.add(models.Chunk(
+                            chunk_id=chunk.chunk_id, doc_id=doc_id, project_id=project_id,
+                            page_number=chunk.page_number, level=chunk.level, section=chunk.section,
+                            text=chunk.text, word_count=chunk.word_count, faiss_idx=faiss_idx,
+                            bbox=chunk.bbox,
+                        ))
+                doc.visuals = "done"
+                db.commit()
+            except Exception:
+                db.rollback()
+                try:
+                    rebuild_project_indexes(db, project_id)
+                except Exception as rebuild_exc:
+                    logger.error(f"[read_visuals] index resync after failure also failed: {rebuild_exc}")
+                raise
+
+        _progress(self, 100, "done")
+        n_tables = sum(1 for c in chunks if c.section == "table")
+        logger.info(f"[read_visuals] {filename}: added {len(chunks)} chunk(s) "
+                    f"({n_tables} table part(s), {len(chunks) - n_tables} figure(s))")
+        return {"status": "done", "doc_id": doc_id, "added": len(chunks),
+                "tables": n_tables, "figures": len(chunks) - n_tables}
+    except Exception:
+        # let the user try again: "running" must not stick after a failure
+        try:
+            db.rollback()
+            d = db.query(models.Document).filter_by(doc_id=doc_id).first()
+            if d and d.visuals == "running":
+                d.visuals = None
+                db.commit()
+        except Exception:
+            pass
+        raise
+    finally:
+        db.close()
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# QUALITY CHECK (app/evaluation)
+# ════════════════════════════════════════════════════════════════════════════
+
+@celery_app.task(bind=True, name="generate_eval_set")
+def generate_eval_set_task(self, project_id: str, per_doc: int = 4):
+    """Create the project's test questions with the AI (about 1 request per 4 questions)."""
+    from app.evaluation.golden_set import generate_set
+    _progress(self, 10, "writing test questions")
+    data = generate_set(project_id, per_doc=per_doc)
+    return {"status": "done", "questions": len(data["questions"])}
+
+
+@celery_app.task(bind=True, name="run_eval")
+def run_eval_task(self, project_id: str, with_answers: bool = False, limit=None):
+    """Run the quality check; the report is saved in data/eval/<project>/reports/."""
+    from app.evaluation.runner import run
+    _progress(self, 2, "checking")
+
+    def on_progress(done, total):
+        _progress(self, int(100 * done / max(1, total)) - 1, f"question {done} of {total}")
+
+    report = run(project_id, with_answers=with_answers, limit=limit, progress=on_progress)
+    return {"status": "done", "summary": report["summary"]}
 
 
 # ── Helper ─────────────────────────────────────────────────────────────────

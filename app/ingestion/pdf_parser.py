@@ -1,6 +1,6 @@
 import fitz  # PyMuPDF
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Generator, List
 import logging
 import os
@@ -46,6 +46,8 @@ class ParsedPage:
     has_tables: bool
     is_ocr: bool
     word_count: int
+    # tables and figure regions (app/ingestion/visuals.py), when a caller collects them
+    visuals: list = field(default_factory=list)
 
 
 # ── Parser ──────────────────────────────────────────────────────────────────
@@ -145,14 +147,14 @@ class PDFParser:
             text = self._ocr_page(page, page_number)
             is_ocr = True
 
-        has_tables, table_text = self._extract_tables(page)
-        if has_tables:
-            text = text + "\n\n" + table_text
-
+        # Tables and figures become chunks of their own (Markdown tables, figure
+        # descriptions) in a background job after indexing (read_visuals in
+        # app/workers/tasks.py), so they are not glued onto the page text here and
+        # the upload does not wait for the image model.
         return ParsedPage(
             page_number=page_number,
             text=text.strip(),
-            has_tables=has_tables,
+            has_tables=False,
             is_ocr=is_ocr,
             word_count=len(text.split()),
         )
@@ -178,22 +180,3 @@ class PDFParser:
         pix = page.get_pixmap(matrix=mat, alpha=False)
         img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
         return pytesseract.image_to_string(img, config="--psm 6")
-
-    def _extract_tables(self, page: fitz.Page) -> tuple[bool, str]:
-        try:
-            # find_tables() works from ruled lines / rectangles. A page with no
-            # vector drawings cannot contain such a table, and the detection is
-            # the slowest per-page step, so skip those pages.
-            if not page.get_drawings():
-                return False, ""
-            tables = page.find_tables()
-            if not tables.tables:
-                return False, ""
-            rows = []
-            for table in tables.tables:
-                for row in table.extract():
-                    rows.append(" | ".join(str(c).strip() if c else "" for c in row))
-            return True, "\n".join(rows)
-        except Exception as e:
-            logger.warning(f"[pdf_parser] Table extraction failed: {e}")
-            return False, ""

@@ -420,3 +420,85 @@ def scan_summary(status: dict) -> str:
     when   = str(status.get("scanned_at") or "")[:16].replace("T", " ")
     suffix = f" ({when} UTC)" if when else ""
     return f"Last scan: {done} of {total} passage comparisons completed{suffix}."
+
+
+# ── Page view (the cited sentence shown on the real PDF page) ────────────────
+
+_PAGE_TAG = re.compile(r"\s*\[p\.\s*(\d+)\]\s*$")
+
+
+def split_page_tag(text: str):
+    """'The limit is 4,000 IU. [p. 5]' -> ('The limit is 4,000 IU.', 5); no tag -> (text, None)."""
+    text = text or ""
+    m = _PAGE_TAG.search(text)
+    if not m:
+        return text.strip(), None
+    return text[:m.start()].strip(), int(m.group(1))
+
+
+def page_view_caption(result: dict, asked_page=None, section: str = "") -> str:
+    """One line under the page image: what is highlighted, and where."""
+    page = result.get("page") or asked_page
+    mode = result.get("mode")
+    if mode == "region":
+        what = "table" if section == "table" else "figure"
+        return f"Page {page} — the {what} is outlined in orange."
+    if mode == "text":
+        moved = (f" (the passage continues from page {asked_page})"
+                 if asked_page and page and page != asked_page else "")
+        partial = "" if result.get("coverage", 0) >= 0.6 else " Only part of the quote matched the page text."
+        return f"Page {page} — the quoted text is highlighted in yellow{moved}.{partial}"
+    return f"Page {page}. " + (result.get("note") or "No highlight available.")
+
+
+def source_kind_badge(section: str) -> str:
+    """A small label for a citation that is a table or a figure (empty for normal text)."""
+    return {"table": "📊 Table", "figure": "🖼 Figure"}.get(section or "", "")
+
+
+# ── Quality check report ─────────────────────────────────────────────────────
+
+EVAL_HEADLINE = [
+    ("hit@6",         "Search finds the right page",           "Share of questions where the passage that answers it is among the 6 passages the AI is given."),
+    ("hit@1",         "…as the very first result",             "Share of questions where that passage is ranked first."),
+    ("mrr",           "Ranking quality (MRR)",                 "1 when the right passage is always first, 0.5 when always second; 0 when missed."),
+    ("facts_found",   "Key facts in the evidence",             "Share of the expected key facts (numbers, names, terms) present in the passages found."),
+    ("correct",       "Answers state the key facts",           "Share of the expected key facts that the answer actually states."),
+    ("cited_right",   "Answers cite the right page",           "Share of answers with a citation pointing to the page the question came from."),
+    ("grounded",      "Answers backed by the PDFs",            "Share of answers the confidence check found backed by the PDFs."),
+    ("refused_right", "Says \"not in your PDFs\" correctly",   "For questions the PDFs cannot answer: share where the app said so instead of inventing."),
+]
+
+
+def pct(value) -> str:
+    return "—" if value is None else f"{value:.0%}"
+
+
+def eval_rows(report: dict) -> list:
+    """One row per test question, in plain words, for the report table."""
+    rows = []
+    for r in (report or {}).get("results", []):
+        refusal = r.get("type") == "not_in_docs"
+        pages = ", ".join(str(p) for p in r.get("pages") or [])
+        expected = "not in the PDFs" if refusal else f"{short_name(r.get('doc') or '', 28)} p. {pages}".strip()
+        if refusal:
+            search = "—"
+        elif r.get("rank"):
+            search = f"✅ #{r['rank']}"
+        elif r.get("right_doc"):
+            search = "⚠️ right PDF, other page"
+        else:
+            search = "❌ missed"
+        row = {"Question": r.get("question", ""), "Expected source": expected, "Search": search,
+               "Facts in evidence": "—" if refusal else pct(r.get("facts_found"))}
+        if "answer_error" in r:
+            row["Answer"] = f"⏸ could not run ({r['answer_error']})"
+        elif "answer" in r:
+            if refusal:
+                row["Answer"] = "✅ said not in PDFs" if r.get("refused_right") else "❌ answered anyway"
+            else:
+                row["Answer"] = f"{pct(r.get('correct'))} of facts" + (" · cited ✅" if r.get("cited_right") else " · cited ❌")
+        if r.get("error"):
+            row["Search"] = "⚠️ error"
+        rows.append(row)
+    return rows

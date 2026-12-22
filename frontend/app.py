@@ -6,7 +6,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from api_client import api
-from formatting import (chat_label, clean_project_name, confidence_note, not_found_notice, project_label, duplicate_notice, format_answer, scan_notice,
+from formatting import (EVAL_HEADLINE, eval_rows, pct, page_view_caption, source_kind_badge, split_page_tag, chat_label, clean_project_name, confidence_note, not_found_notice, project_label, duplicate_notice, format_answer, scan_notice,
                         scan_summary, scope_caption, scope_labels, short_name, trim_partial,
                         unique_document_count)
 
@@ -77,6 +77,23 @@ def _start_new_chat():
 def esc(value) -> str:
     """HTML-escape any text before it is placed inside unsafe_allow_html markup."""
     return _html.escape(str(value if value is not None else ""), quote=True)
+
+
+@st.cache_data(ttl=600, max_entries=40, show_spinner=False)
+def _page_image(chunk_id: str, quote: str, doc_id: str, page: int) -> dict:
+    return api.get_page_image(chunk_id=chunk_id, quote=quote, doc_id=doc_id, page=page)
+
+
+def show_pdf_page(chunk_id: str = "", quote: str = "", doc_id: str = "", page: int = 0,
+                  section: str = ""):
+    """The real PDF page with the quoted sentence highlighted (or the table/figure outlined)."""
+    with st.spinner("Opening the page…"):
+        res = _page_image(chunk_id, quote or "", doc_id, int(page or 0))
+    if res.get("error"):
+        st.warning(f"Could not open the page: {res['error']}")
+        return
+    st.image(res["png"], width="stretch")
+    st.caption(page_view_caption(res, page, section))
 
 
 def _reset_project_state(project_id: str):
@@ -613,6 +630,29 @@ with st.sidebar:
                             for t in guide["key_topics"]
                         )
                         st.markdown(tags, unsafe_allow_html=True)
+                    # Tables & charts: read automatically for new uploads; older ones on request
+                    if doc.get("visuals") == "done":
+                        st.caption("📊 Tables and charts are read too.")
+                    elif doc.get("visuals") == "running":
+                        st.caption("📊 Reading tables and charts… a few minutes (the image model "
+                                   "reads only a few pictures a minute). The text is searchable already.")
+                        if st.button("↻ Try again", key=f"vis_redo_{doc['doc_id']}",
+                                     help="Only if this has been stuck for a long time (e.g. after a restart)."):
+                            res = api.read_visuals(doc["doc_id"], redo=True)
+                            if res.get("error"):
+                                st.error(f"Could not start: {res['error']}")
+                            else:
+                                _get_docs.clear()
+                                st.rerun()
+                    elif st.button("📊 Read tables & charts", key=f"vis_{doc['doc_id']}",
+                                   help="Uploaded before this feature: read its tables and describe its "
+                                        "charts and diagrams so questions about them can be answered."):
+                        res = api.read_visuals(doc["doc_id"])
+                        if res.get("error"):
+                            st.error(f"Could not start: {res['error']}")
+                        else:
+                            _get_docs.clear()
+                            st.rerun()
                     if st.button("🗑 Delete", key=f"del_{doc['doc_id']}"):
                         with st.spinner("Deleting and rebuilding index…"):
                             res = api.delete_document(doc["doc_id"])
@@ -726,7 +766,7 @@ if len(_valid_ids) >= 2:
     if not st.session_state["chat_scope"]:
         st.caption("Nothing picked, so every PDF will be used.")
 
-tab_chat, tab_docs, tab_contra, tab_gaps, tab_questions, tab_insights, tab_timeline = st.tabs([
+tab_chat, tab_docs, tab_contra, tab_gaps, tab_questions, tab_insights, tab_timeline, tab_quality = st.tabs([
     "💬  Chat",
     "📄  Documents",
     "⚡  Contradictions",
@@ -734,6 +774,7 @@ tab_chat, tab_docs, tab_contra, tab_gaps, tab_questions, tab_insights, tab_timel
     "💡  Smart Questions",
     "🔮  Insights",
     "📅  Timeline",
+    "📏  Quality",
 ])
 
 
@@ -849,6 +890,7 @@ with tab_chat:
                                             font-size:0.78rem;border-radius:4px;padding:2px 8px;">[{esc(c['number'])}]</span>
                                         <span style="color:#E2E8F0;font-weight:600;font-size:0.88rem;">
                                             📄 {esc(c['filename'])}</span>
+                                        {('<span style="background:#2A2010;color:#FBBF24;font-size:0.72rem;border-radius:4px;padding:2px 6px;">' + source_kind_badge(c.get('section')) + '</span>') if source_kind_badge(c.get('section')) else ''}
                                         <span style="background:#1A2535;color:#6C63FF;font-weight:700;
                                             font-size:0.82rem;border-radius:4px;padding:2px 8px;margin-left:auto;">
                                             Page {esc(c['page_number'])}</span>
@@ -856,6 +898,13 @@ with tab_chat:
                                     {quote_block}
                                 </div>
                                 """, unsafe_allow_html=True)
+                                if c.get("chunk_id") and st.toggle(
+                                    "🔍 Show it on the PDF page",
+                                    key=f"pdfview_{idx}_{c['number']}",
+                                ):
+                                    show_pdf_page(chunk_id=c["chunk_id"], quote=display_quote,
+                                                  page=c.get("page_number") or 0,
+                                                  section=c.get("section", ""))
 
                     # ── Follow-up suggestion buttons ──────────────────────────
                     if follow_ups:
@@ -877,7 +926,13 @@ with tab_chat:
             st.markdown('<div class="chat-end-marker"></div>', unsafe_allow_html=True)
 
         # ── Auto-scroll the chat container (never the page) to the bottom ─────
-        components.html("""
+        # Only when the conversation changed: opening a source's PDF page (or any other
+        # click inside an older answer) must not throw the reader to the bottom.
+        _n_msgs = (st.session_state.get("session_id"), len(st.session_state["messages"]))
+        _scroll_now = st.session_state.get("_scrolled_for") != _n_msgs
+        st.session_state["_scrolled_for"] = _n_msgs
+        if _scroll_now:
+            components.html("""
         <script>
         (function() {
             function scrollChat() {
@@ -910,7 +965,7 @@ with tab_chat:
             setTimeout(scrollChat, 1200);
         })();
         </script>
-        """, height=0, scrolling=False)
+            """, height=0, scrolling=False)
 
     # ════════════════════════════════════════════════════════════════════════
     # CHAT INPUT — placed AFTER the message container so Streamlit pins it
@@ -1198,6 +1253,17 @@ with tab_contra:
                     f'💬 {esc(contra["explanation"])}</p>',
                     unsafe_allow_html=True,
                 )
+                if contra.get("doc_id_a") and st.toggle(
+                    "🔍 Show both sentences on their PDF pages", key=f"contra_view_{contra['id']}"
+                ):
+                    view_a, view_b = st.columns(2)
+                    for col, doc_key, text_key in ((view_a, "doc_id_a", "text_a"), (view_b, "doc_id_b", "text_b")):
+                        quote, page = split_page_tag(contra[text_key])
+                        with col:
+                            if page:
+                                show_pdf_page(doc_id=contra[doc_key], quote=quote, page=page)
+                            else:
+                                st.caption("No page number was stored for this sentence.")
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1528,3 +1594,139 @@ with tab_timeline:
                 f'</div>',
                 unsafe_allow_html=True,
             )
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# TAB 8 — QUALITY CHECK (report card)
+# ════════════════════════════════════════════════════════════════════════════
+def _wait_for_job(job_id: str, label: str, max_seconds: int = 1800) -> dict:
+    """Show a progress bar until a background job ends; returns its last status."""
+    bar = st.progress(0, text=label)
+    start = time.time()
+    status = {}
+    while time.time() - start < max_seconds:
+        status = api.get_job_status(job_id)
+        if status.get("status") in ("completed", "failed"):
+            break
+        bar.progress(min(max(int(status.get("progress") or 0), 0), 100) / 100,
+                     text=f"{label} · {status.get('stage') or 'working'}")
+        time.sleep(1.5)
+    bar.empty()
+    return status
+
+
+with tab_quality:
+    st.markdown("### 📏 Quality check")
+    st.markdown(
+        '<p style="color:#A0AEC0;font-size:0.85rem;">'
+        "A report card for this project: a set of test questions with known answers is run "
+        "through the real search and (optionally) the real answers, and scored. Run it again "
+        "after any change to see whether quality went up or down.</p>",
+        unsafe_allow_html=True,
+    )
+    _pid = st.session_state["project_id"]
+    _qset = api.get_eval_questions(_pid)
+    _questions = _qset.get("questions") or []
+    _n_answerable = sum(1 for q in _questions if q.get("type") != "not_in_docs")
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        _make = st.button("✨ Create test questions" if not _questions else "✨ Recreate test questions",
+                          width="stretch", key="eval_make",
+                          help="The AI writes questions from passages spread across your PDFs, with the "
+                               "facts a correct answer must contain (about 1 AI request per 4 questions).")
+    with c2:
+        _run_search = st.button("▶ Check search (free)", width="stretch", key="eval_search",
+                                disabled=not _questions,
+                                help="Runs the real search for every question. No AI requests.")
+    with c3:
+        _run_answers = st.button(f"▶ Check answers too (~{4 * len(_questions)} AI requests)",
+                                 width="stretch", key="eval_answers", disabled=not _questions,
+                                 help="Runs the whole chat pipeline for every question: about 4 AI requests each.")
+
+    if _make:
+        res = api.create_eval_questions(_pid)
+        if res.get("error"):
+            st.error(f"Could not start: {res['error']}")
+        else:
+            end = _wait_for_job(res["job_id"], "Writing test questions")
+            if end.get("status") == "failed":
+                st.error(f"Creating the questions failed: {end.get('error', '')[:300]}")
+            else:
+                st.rerun()
+    if _run_search or _run_answers:
+        res = api.run_eval(_pid, answers=bool(_run_answers))
+        if res.get("error"):
+            st.error(f"Could not start: {res['error']}")
+        else:
+            end = _wait_for_job(res["job_id"], "Checking")
+            if end.get("status") == "failed":
+                st.error(f"The check failed: {end.get('error', '')[:300]}")
+            else:
+                st.rerun()
+
+    if not _questions:
+        st.info("No test questions yet. Create them first; you can also edit "
+                f"data/eval/{_pid}/golden_set.json by hand.")
+    else:
+        st.caption(f"{len(_questions)} test questions ({_n_answerable} answerable from your PDFs, "
+                   f"{len(_questions) - _n_answerable} that they cannot answer).")
+
+    _rep = api.get_eval_report(_pid)
+    _latest, _prev = _rep.get("latest"), _rep.get("previous_summary")
+    if _latest:
+        _sum = _latest["summary"]
+        _change = _latest.get("change") or {}
+        st.markdown(
+            f'<p style="color:#718096;font-size:0.8rem;margin-top:10px;">Last run: '
+            f'{esc(_latest["created_at"].replace("T", " "))} UTC · '
+            f'{"search and answers" if _latest.get("with_answers") else "search only"} · '
+            f'{_sum["questions"]} questions'
+            + (f' · compared with the run of {esc(_latest["previous_at"].replace("T", " "))}' if _latest.get("previous_at") else "")
+            + "</p>",
+            unsafe_allow_html=True,
+        )
+        tiles = [(k, label, tip) for k, label, tip in EVAL_HEADLINE if _sum.get(k) is not None]
+        for i in range(0, len(tiles), 4):
+            cols = st.columns(4)
+            for col, (key, label, tip) in zip(cols, tiles[i:i + 4]):
+                with col:
+                    delta = _change.get(key)
+                    st.metric(label, pct(_sum[key]) if key != "mrr" else f"{_sum[key]:.2f}",
+                              delta=(f"{delta:+.0%}" if key != "mrr" else f"{delta:+.2f}") if delta else None,
+                              help=tip)
+        if _sum.get("answers_failed"):
+            st.warning(f"{_sum['answers_failed']} answer(s) could not run ({_sum.get('answers_failed_reason')}). "
+                       "They are left out of the answer scores, not counted as wrong. Run the answer check "
+                       "again when the AI is available.")
+        if _sum.get("search_ms") is not None:
+            st.caption(f"Average search time {int(_sum['search_ms'])} ms"
+                       + (f" · average answer time {_sum['answer_ms'] / 1000:.1f} s" if _sum.get("answer_ms") else ""))
+
+        st.dataframe(eval_rows(_latest), width="stretch", hide_index=True)
+
+        _missed = [r for r in _latest["results"] if r.get("type") != "not_in_docs" and not r.get("rank")]
+        if _missed:
+            with st.expander(f"🔎 Where search missed ({len(_missed)})"):
+                for r in _missed:
+                    found = ", ".join(f"{short_name(t['filename'], 22)} p. {t['page']}" for t in r.get("top") or []) or "nothing"
+                    st.markdown(f"**{esc(r['question'])}**  \nexpected {esc(r['doc'])} p. "
+                                f"{', '.join(str(p) for p in r['pages'])} · found instead: {esc(found)}")
+        if _latest.get("with_answers"):
+            with st.expander("💬 The answers"):
+                for r in _latest["results"]:
+                    st.markdown(f"**{esc(r['question'])}**")
+                    st.caption(f"Expected facts: {', '.join(r.get('facts') or []) or '— (should say it is not in the PDFs)'}")
+                    st.markdown(f'<div style="color:#A0AEC0;font-size:0.85rem;margin-bottom:12px;">'
+                                f'{format_answer(r.get("answer") or "")}</div>', unsafe_allow_html=True)
+    elif _questions:
+        st.info("No report yet: press \"Check search (free)\".")
+
+    if _questions:
+        with st.expander("📋 The test questions"):
+            for q in _questions:
+                where = "not in the PDFs" if q.get("type") == "not_in_docs" else f"{q.get('doc')} p. {', '.join(str(p) for p in q.get('pages') or [])}"
+                facts = f" · facts: {', '.join(q.get('facts') or [])}" if q.get("facts") else ""
+                st.markdown(f"- {esc(q['question'])}  \n  <span style='color:#718096;font-size:0.78rem;'>{esc(where)}{esc(facts)}</span>",
+                            unsafe_allow_html=True)
+

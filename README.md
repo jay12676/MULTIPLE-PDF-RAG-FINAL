@@ -43,6 +43,7 @@ DocuMind adds **5 features that do not exist in any current tool**:
 
 1. [How RAG Works in This System](#how-rag-works-chunking--storage)
 2. [5 Unique Features](#5-unique-features)
+   - [See the source in the PDF, tables & charts, quality check](#see-the-source-in-the-pdf-tables--charts-quality-check)
 3. [Full System Architecture](#full-system-architecture)
 4. [How Streamlit Talks to FastAPI](#how-streamlit-talks-to-fastapi)
 5. [Streamlit UI — Screens & Components](#streamlit-ui--screens--components)
@@ -358,6 +359,103 @@ Output in Streamlit (shown in dashboard on first load):
   │ all other 14 docs say it grew                          │
   └────────────────────────────────────────────────────────┘
 ```
+
+---
+
+## See the source in the PDF, tables & charts, quality check
+
+### Click a citation, see the sentence highlighted in the PDF
+
+Every source card under an answer has a **🔍 Show it on the PDF page** switch. It opens the
+real page of the PDF with the quoted sentence highlighted in yellow, so you can check the
+answer against the original in one click. Contradiction cards have the same switch, which shows
+both sentences on their pages side by side.
+
+```
+How the sentence is found on the page (app/retrieval/page_view.py)
+  1. Read the page word by word, with each word's position (PyMuPDF)
+  2. Normalise the page words and the quote the same way: case, punctuation, PDF ligatures,
+     and words the PDF split over two lines ("con-" + "tent" -> "content")
+  3. difflib finds the runs of words they share, in order. Only runs of 3+ words count, so a
+     common word such as "the" elsewhere on the page is never highlighted on its own.
+     Small gaps (a word the model changed) are filled, so it reads as one passage.
+  4. Matched words are merged into one rectangle per line and drawn as a highlight
+  5. Weak match on the cited page? The next and previous pages are tried (a passage can run on)
+Table / figure sources: their region is stored with the chunk, so it is outlined in orange.
+Scanned pages have no text layer: the page is shown and the app says it cannot mark it.
+```
+
+`GET /chunks/{chunk_id}/page-image?quote=...` returns the PNG (headers say which page, whether
+the text or a region was marked, and how much of the quote matched). Rendering happens on the
+backend, so the browser never needs direct access to the PDF files.
+
+### Tables and charts are read, not lost
+
+Plain text extraction turns a table into a stream of cell values and a chart into a few axis
+labels. `app/ingestion/visuals.py` makes each table and figure a **chunk of its own**:
+
+| | How it is read | What is stored |
+|---|---|---|
+| **Table** (ruled lines) | PyMuPDF table detection; empty "ghost" columns dropped | A Markdown table (header row, columns), split every 30 rows with the header repeated, plus its "Table 3: ..." caption |
+| **Figure** (chart, diagram, picture) | Pictures and clusters of vector drawings, ignoring icons and lines; a slide whose visuals cover most of the page is read as one | A description from an image-reading model (`VISION_MODEL`, default `qwen/qwen3.8-27b`): kind of chart, labels, key numbers, the takeaway; plus the caption |
+
+So a question like *"What was the outcome of the finer-grained data experiment?"* finds the table
+row, and the answer can show it as a real table. The citation outlines the table on the page.
+
+Cost and limits:
+- **The upload does not wait for it.** The text is indexed first; tables and figures are read
+  next in the background (`read_visuals` task), and their chunks are added when ready.
+- **The image model has its own limits** (on the free tier about 7,000 image tokens a minute,
+  so 3-4 pictures a minute, and a daily cap). Per-minute limits are waited out; at most
+  `MAX_VISION_FIGURES` (30) figures per document go to the model, the largest first.
+- **Nothing is lost when the model is unavailable**: the figure's text is read with Tesseract
+  OCR instead (free, local). A picture the model calls decorative is dropped.
+- **Identical copies reuse the work**: a copy of an already-read PDF gets the same table and
+  figure chunks without any AI call.
+- PDFs uploaded before this feature have a **📊 Read tables & charts** button in the sidebar.
+
+Measured on the internship deck: 2 tables and 9 slide visuals, all 9 described by the model,
+in 143 s. The table on slide 9 became a 5-row, 3-column Markdown table.
+
+### Quality check (the 📏 Quality tab)
+
+A report card for the project, so "does it work?" has a number, and a change that makes
+things worse shows up at once.
+
+```
+1. Test questions (data/eval/<project>/golden_set.json)
+   "✨ Create test questions": passages are taken from across every PDF, the AI writes one
+   self-contained question per passage plus 1-3 key facts copied word for word from it.
+   A question is kept only if its facts really are in the passage and it does not say
+   "this passage" / "the author". Two questions the PDFs cannot answer are added.
+   You can edit the file by hand.
+
+2. "▶ Check search (free)": every question goes through the real search
+   (hybrid + re-ranker, exactly what the chat uses). No AI requests.
+     Search finds the right page    the right PDF + page is among the 6 passages the AI gets
+     ...as the very first result    it is ranked first
+     Ranking quality (MRR)          1 = always first, 0.5 = always second, 0 = missed
+     Key facts in the evidence      the expected facts appear in the passages found
+
+3. "▶ Check answers too": the whole pipeline (about 4 AI requests a question)
+     Answers state the key facts    exact match of the facts (numbers must match exactly)
+     Answers cite the right page    a citation points to the page the question came from
+     Answers backed by the PDFs     the confidence check did not flag it
+     Says "not in your PDFs"        for the questions the PDFs cannot answer
+
+4. Each run is saved (the newest 20 kept) and compared with the previous one: the tiles show
+   the change. An answer that could not run (AI limit reached) is reported as such and left
+   out of the scores, never counted as wrong; the check stops asking after a daily limit.
+```
+
+Facts are matched exactly instead of asking an AI judge, so the answer check is free to score,
+repeatable, and cannot be talked into a wrong verdict. Command line:
+`python -m app.evaluation.runner --project default_project [--answers] [--generate]`.
+
+Measured on the 5 PDFs: 13 test questions (11 answerable). Search found the right page as the
+**first** result for all 11. Questions written from a passage share its wording, which makes
+them easier than real users' questions, so treat 100% as "nothing broken", and add your own
+harder questions to the file to measure more.
 
 ---
 
@@ -854,7 +952,7 @@ full upload from about 458 s to 147 s.
 DocuMind/
 │
 ├── frontend/
-│   ├── app.py                        # the whole Streamlit UI (sidebar + 7 tabs)
+│   ├── app.py                        # the whole Streamlit UI (sidebar + 8 tabs)
 │   ├── formatting.py                 # renders an answer as safe HTML (markdown + LaTeX)
 │   └── api_client.py                 # every HTTP call to the backend, with timeouts
 │
@@ -874,11 +972,13 @@ DocuMind/
 │   │   ├── timeline.py               # POST /timeline
 │   │   ├── brief.py                  # POST /brief
 │   │   ├── chats.py                  # GET /chats, GET /chats/{id}, DELETE /chats/{id}
-│   │   └── projects.py               # GET /projects (the sidebar's project dropdown)
+│   │   ├── projects.py               # GET /projects (the sidebar's project dropdown)
+│   │   └── evaluation.py             # /eval/... the quality check (questions, runs, reports)
 │   │
 │   ├── ingestion/
 │   │   ├── pdf_parser.py             # PyMuPDF + OCR, one file handle per thread
-│   │   ├── chunker.py                # levels 1-3 (level 4 implemented, not run)
+│   │   ├── chunker.py                # levels 1-3 (level 4 implemented, not run) + table/figure chunks
+│   │   ├── visuals.py                # tables -> Markdown, figures -> image-model description / OCR
 │   │   └── embedder.py               # fastembed / ONNX batch embedding
 │   │
 │   ├── storage/
@@ -896,7 +996,8 @@ DocuMind/
 │   │   ├── scope.py                  # chosen documents -> the chunk ids a search may use
 │   │   ├── reranker.py               # cross-encoder
 │   │   ├── context_assembler.py      # chunk_id -> text + metadata from SQLite
-│   │   └── chunk_filter.py           # drops contents pages and bibliographies
+│   │   ├── chunk_filter.py           # drops contents pages and bibliographies
+│   │   └── page_view.py              # the PDF page as an image, cited sentence highlighted
 │   │
 │   ├── reasoning/
 │   │   ├── qa_graph.py               # linear 5-node Q&A graph
@@ -910,13 +1011,18 @@ DocuMind/
 │   │   ├── doc_sampling.py           # picks passages from across a whole document for the timeline
 │   │   └── state.py                  # shared typed state
 │   │
+│   ├── evaluation/
+│   │   ├── golden_set.py             # test questions: create (AI, checked) / load / save
+│   │   ├── metrics.py                # hit@k, MRR, fact matching, run-to-run change
+│   │   └── runner.py                 # run the check, keep the reports (also a command line)
+│   │
 │   ├── memory/
 │   │   ├── session_manager.py        # Redis conversation history (an atomic list, no lost turns)
 │   │   └── chat_store.py             # permanent chat history in SQLite ("Past chats")
 │   │
 │   └── workers/
 │       ├── celery_app.py
-│       └── tasks.py                  # ingest_pdf + gaps / contradictions / source guide
+│       └── tasks.py                  # ingest_pdf, read_visuals, quality check + gaps / contradictions / source guide
 │
 ├── tests/
 │   ├── test_project_names.py         # 8 tests: unsafe project names are refused everywhere
@@ -934,12 +1040,17 @@ DocuMind/
 │   ├── test_doc_sampling.py          # 13 tests: which passages the timeline reads
 │   ├── test_session_memory.py        # 12 tests: chat history in Redis (concurrent turns, window, TTL)
 │   ├── test_followup.py              # 23 tests: rewriting follow-up questions for search
-│   └── test_contradiction_reliability.py  # 52 tests: rate limits, shortlist, reviewer vote, safe saving, status
+│   ├── test_contradiction_reliability.py  # 52 tests: rate limits, shortlist, reviewer vote, safe saving, status
+│   ├── test_page_view.py             # 18 tests: finding and highlighting the cited sentence, the page-image endpoints
+│   ├── test_visuals.py               # 16 tests: tables -> Markdown, finding figures, image model / OCR fallback
+│   ├── test_evaluation.py            # 18 tests: scoring, creating questions, runs, limits, endpoints
+│   └── test_quality_frontend.py      # 10 tests: page-view captions, badges, the report table, requests
 │
 ├── data/
 │   ├── uploads/                      # raw PDFs
 │   ├── indexes/                      # FAISS + BM25 per project
-│   └── db/                           # SQLite (dev)
+│   ├── db/                           # SQLite (dev)
+│   └── eval/<project>/               # quality check: golden_set.json + reports/ (not in git)
 │
 ├── Dockerfile.backend / Dockerfile.celery / Dockerfile.frontend
 ├── docker-compose.yml
@@ -972,6 +1083,11 @@ DocuMind/
 | GET | `/chats/{session_id}` | One saved chat with its answers, sources and confidence |
 | DELETE | `/chats/{session_id}` | Delete a saved chat |
 | GET | `/projects` | Every project with documents or chats, with counts, most recently used first |
+| GET | `/chunks/{chunk_id}/page-image?quote=` | The page a citation comes from as a PNG, the quote highlighted (a table/figure outlined) |
+| GET | `/documents/{doc_id}/page-image?page=&quote=` | Any page as a PNG with `quote` highlighted (used by contradiction cards) |
+| POST | `/documents/{doc_id}/visuals` | Read the tables & figures of an older upload in the background (`redo=true`: read again) |
+| GET | `/eval/questions`, `/eval/report` | The project's test questions; the newest quality report (+ the previous one's scores) |
+| POST | `/eval/questions`, `/eval/run?answers=` | Create test questions (AI); run the quality check (search only is free) |
 | GET | `/health` | Liveness check (`{"status": "ok"}`) |
 
 Conversation history is kept in Redis per `session_id`, and every answer is written to the `audit_logs` table. Neither has its own endpoint.
@@ -1058,6 +1174,9 @@ MAX_CHUNKS_RETRIEVED=20
 UPLOAD_DIR=data/uploads
 INDEX_DIR=data/indexes
 DB_DIR=data/db
+# Tables & charts (optional): the image-reading model, empty = OCR only
+VISION_MODEL=qwen/qwen3.8-27b
+MAX_VISION_FIGURES=30
 ```
 
 > **Pick a model your key can use.** GROQ retires models over time. `llama3-70b-8192` and
@@ -1207,13 +1326,13 @@ the file is piped in and runs with the standard `unittest` runner:
 docker compose exec -T backend python -W ignore - < tests/test_index_reliability.py
 ```
 
-Expected ending: `Ran 16 tests` and `OK`.
+Expected ending: `Ran 18 tests` and `OK`.
 
 The streaming endpoint has its own 7 tests (event order, mid-answer failures, what gets
 saved). They use fake model output, so no GROQ call is made, but they import the backend, so
 run them in the container too. The chat-history tests (12) need Redis, so they run there as
 well; they fire 40 turns at one session at once and check none is lost. The follow-up tests
-(23) and the contradiction reliability tests (44) use a fake model, so they cost no GROQ requests:
+(23) and the contradiction reliability tests (52) use a fake model, so they cost no GROQ requests:
 
 ```bash
 docker compose exec -T backend python -W ignore - < tests/test_streaming.py
@@ -1226,18 +1345,35 @@ docker compose exec -T backend python -W ignore - < tests/test_followup.py
 docker compose exec -T backend python -W ignore - < tests/test_contradiction_reliability.py
 docker compose exec -T backend python -W ignore - < tests/test_doc_scope.py
 docker compose exec -T backend python -W ignore - < tests/test_answer_check.py
+docker compose exec -T backend python -W ignore - < tests/test_page_view.py
+docker compose exec -T backend python -W ignore - < tests/test_visuals.py
+docker compose exec -T backend python -W ignore - < tests/test_evaluation.py
 ```
 
+The page-view (18), tables & figures (16) and quality-check (18) tests build their own small
+PDFs and use a fake image model and fake answers, so they cost no AI requests.
+
 The answer renderer (40 tests), the stream reader (6), the year detector (17), the
-timeline sampler (13) and the picker/duplicate/confidence/chat/project helpers (16) need nothing but Python, so run them from the project folder:
+timeline sampler (13), the picker/duplicate/confidence/chat/project helpers (16) and the
+page-view / quality-report helpers (10) need nothing but Python, so run them from the project folder:
 
 ```bash
-python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year tests.test_doc_sampling tests.test_scope_frontend -v
+python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year tests.test_doc_sampling tests.test_scope_frontend tests.test_quality_frontend -v
 ```
 
 ---
 
 ## Known Limitations
+
+- **Reading figures is slow on the free tier.** The image model takes about 3-4 pictures a
+  minute, so a paper with 30 figures needs several minutes (in the background; the text is
+  searchable at once). Over its daily cap, figures are read with OCR, which gets the labels and
+  numbers but not the meaning of a chart. Use **↻ Try again** later for a full description.
+- **Only ruled tables are found as tables.** A table drawn without lines (common on slides) is
+  not detected as one, but a slide is described by the image model, which reads it.
+- **Generated test questions are easy for search.** They are written from a passage and
+  reuse its words. Add real, differently-worded questions to `golden_set.json` for a harder test.
+- **Highlighting needs a text layer.** On a scanned page the page is shown without a highlight.
 
 - **Project names are restricted.** They become folder names, so the API accepts only 1-64
   letters, digits, `-` and `_`, starting with a letter or digit. Anything else (for example

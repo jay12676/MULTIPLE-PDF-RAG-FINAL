@@ -14,6 +14,12 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL: str = "sentence-transformers/all-MiniLM-L6-v2"
     RERANKER_MODEL: str = "Xenova/ms-marco-MiniLM-L-6-v2"
 
+    # Tables & figures: an image-reading model describes charts and diagrams at upload.
+    # Empty VISION_MODEL = no AI for figures (their text is read with OCR instead).
+    VISION_MODEL: str = "qwen/qwen3.8-27b"
+    MAX_VISION_FIGURES: int = 30     # image-model calls per document at most (largest figures first)
+    MAX_FIGURES: int = 80            # figures kept per document (the rest of them: OCR text only)
+
     # Chunking
     CHUNK_SIZE: int = 512
     CHUNK_OVERLAP: int = 64
