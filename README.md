@@ -1042,7 +1042,7 @@ DocuMind/
 │   ├── test_followup.py              # 23 tests: rewriting follow-up questions for search
 │   ├── test_contradiction_reliability.py  # 52 tests: rate limits, shortlist, reviewer vote, safe saving, status
 │   ├── test_page_view.py             # 18 tests: finding and highlighting the cited sentence, the page-image endpoints
-│   ├── test_visuals.py               # 16 tests: tables -> Markdown, finding figures, image model / OCR fallback
+│   ├── test_visuals.py               # 18 tests: tables -> Markdown, finding figures, image model / OCR fallback
 │   ├── test_evaluation.py            # 18 tests: scoring, creating questions, runs, limits, endpoints
 │   └── test_quality_frontend.py      # 10 tests: page-view captions, badges, the report table, requests
 │
@@ -1350,7 +1350,7 @@ docker compose exec -T backend python -W ignore - < tests/test_visuals.py
 docker compose exec -T backend python -W ignore - < tests/test_evaluation.py
 ```
 
-The page-view (18), tables & figures (16) and quality-check (18) tests build their own small
+The page-view (18), tables & figures (18) and quality-check (18) tests build their own small
 PDFs and use a fake image model and fake answers, so they cost no AI requests.
 
 The answer renderer (40 tests), the stream reader (6), the year detector (17), the
