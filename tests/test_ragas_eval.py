@@ -113,6 +113,20 @@ class RunTests(_ProjectCase):
         self.assertIsNone(report["summary"]["faithfulness"])
         self.assertIn("could not be scored", ragas_eval.format_report(report))
 
+    def test_an_incomplete_run_raises_no_alert_and_is_not_the_baseline(self):
+        ragas_eval.run_ragas(self.pid, limit=2, answer=_answer, scorer=_scorer(0.95))
+        partial = lambda samples: [{"faithfulness": 0.2, "answer_relevancy": None,
+                                    "context_precision": None, "context_recall": None} for _ in samples]
+        cut = ragas_eval.run_ragas(self.pid, limit=2, answer=_answer, scorer=partial)
+        self.assertFalse(cut["complete"])
+        self.assertEqual((cut["change"], cut["alerts"]), ({}, []))
+        self.assertFalse(os.path.exists(self.alerts_file))
+        self.assertIn("Incomplete run", ragas_eval.format_report(cut))
+        # the next complete run is compared with the last COMPLETE one (0.95), not the cut one
+        later = ragas_eval.run_ragas(self.pid, limit=2, answer=_answer, scorer=_scorer(0.93))
+        self.assertTrue(later["complete"])
+        self.assertEqual(later["change"]["faithfulness"], -0.02)
+
     def test_unscored_values_are_left_out(self):
         scorer = lambda samples: [{"faithfulness": None, "answer_relevancy": 0.5,
                                    "context_precision": None, "context_recall": None},
@@ -146,16 +160,29 @@ class ScoreReadingTests(unittest.TestCase):
                                "llm_context_precision_with_reference": 1.0, "context_recall": 0.25}])
         fake = mock.Mock(return_value=mock.Mock(to_pandas=mock.Mock(return_value=table)))
         with mock.patch("ragas.evaluate", fake):
-            out = ragas_eval.score_samples([{"question": "Q?", "answer": "A", "contexts": ["c"],
-                                             "reference": "R"}])
+            out = ragas_eval.score_samples([{"question": "Q?", "answer": "It is **CC BY 4.0** [1].",
+                                             "contexts": ["c"], "reference": "R"}])
         self.assertEqual(out, [{"faithfulness": 0.5, "answer_relevancy": None,
                                 "context_precision": 1.0, "context_recall": 0.25}])
         kwargs = fake.call_args.kwargs
         self.assertEqual(kwargs["run_config"].max_workers, 1)
         self.assertFalse(kwargs["raise_exceptions"])
+        self.assertEqual(fake.call_args.args[0].samples[0].response, "It is CC BY 4.0.")   # cleaned for the judge
+        relevancy = next(m for m in kwargs["metrics"] if m.name == "answer_relevancy")
+        self.assertEqual(relevancy.strictness, ragas_eval.RELEVANCY_GUESSES)
+        self.assertTrue(kwargs["llm"].bypass_n)              # GROQ: one reply per request
         names = sorted(m.name for m in kwargs["metrics"])
         self.assertEqual(names, ["answer_relevancy", "context_recall", "faithfulness",
                                  "llm_context_precision_with_reference"])
+
+
+class CleanAnswerTests(unittest.TestCase):
+    def test_citations_bold_and_quotes_removed(self):
+        self.assertEqual(ragas_eval.clean_answer('It is called **\u201cmarginalizing over B.\u201d** It sums [1].'),
+                         "It is called marginalizing over B. It sums.")
+        self.assertEqual(ragas_eval.clean_answer("## Result\nUses `LPCMCI` [2, 3] and [4\u20135]."),
+                         "Result\nUses LPCMCI and.")
+        self.assertEqual(ragas_eval.clean_answer(""), "")
 
 
 class AlertTests(unittest.TestCase):

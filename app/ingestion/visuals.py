@@ -81,6 +81,31 @@ class VisualItem:
         return f"{head}\n{self.text}".strip()
 
 
+OCR_PREFIX = "Text in the figure:"
+
+
+def figure_quality(chunk_text: str) -> str:
+    """
+    How a stored figure chunk was read, from its text (see VisualItem.chunk_text):
+      "vision"  described by the image model (good)
+      "ocr"     only the words inside the picture (weak: no meaning of the chart)
+      "caption" only its caption (weak)
+    """
+    body = chunk_text.split("\n", 1)[1].strip() if "\n" in chunk_text else ""
+    if not body:
+        return "caption"
+    return "ocr" if body.startswith(OCR_PREFIX) else "vision"
+
+
+def same_region(a: tuple, b: tuple, min_overlap: float = 0.7) -> bool:
+    """Do two boxes (x0, y0, x1, y1) mark the same figure? (overlap / union >= min_overlap)"""
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return union > 0 and inter / union >= min_overlap
+
+
 # ── Finding tables and figures (runs inside the parser's worker threads) ─────
 
 def _cell(value) -> str:
@@ -365,7 +390,7 @@ def describe_figures(pdf_path: str, items: List[VisualItem], filename: str = "",
         if not text:
             ocr = _ocr_text(png)
             if len(ocr.split()) >= 4:
-                text, source = f"Text in the figure: {ocr[:1500]}", "ocr"
+                text, source = f"{OCR_PREFIX} {ocr[:1500]}", "ocr"
         if not text and fig.caption:
             text, source = "", "caption"
         if not text and not fig.caption:

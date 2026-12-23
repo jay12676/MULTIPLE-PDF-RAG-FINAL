@@ -111,4 +111,4 @@ class ApiTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(argv=["x"], verbosity=1, exit=False)
+    unittest.main(argv=["x"], verbosity=1)  # exits non-zero when a test fails (CI relies on it)

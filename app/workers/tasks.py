@@ -368,11 +368,150 @@ def _describe_visuals(task, pdf_path: str, found: list, filename: str) -> list:
         return [v for v in found if v.kind == "table"]
 
 
+def _add_visual_chunks(db, project_id: str, doc_id: str, chunks: list) -> None:
+    """Embed new table/figure chunks and add them to the indexes and SQLite (caller holds the lock)."""
+    if not chunks:
+        return
+    texts = [c.text for c in chunks]
+    embeddings = embedder.embed_texts(texts)
+    positions = vector_store.add_batch(project_id, embeddings, [c.chunk_id for c in chunks])
+    vector_store.flush(project_id)
+    bm25_store.add(project_id, texts, [c.chunk_id for c in chunks])
+    for chunk, faiss_idx in zip(chunks, positions):
+        db.add(models.Chunk(
+            chunk_id=chunk.chunk_id, doc_id=doc_id, project_id=project_id,
+            page_number=chunk.page_number, level=chunk.level, section=chunk.section,
+            text=chunk.text, word_count=chunk.word_count, faiss_idx=faiss_idx, bbox=chunk.bbox,
+        ))
+
+
+def _bbox_of(chunk) -> tuple:
+    try:
+        return tuple(float(v) for v in (chunk.bbox or "").split(","))
+    except ValueError:
+        return (0.0, 0.0, 0.0, 0.0)
+
+
+def plan_visual_upgrade(old_chunks: list, fresh: list) -> tuple:
+    """
+    Which figures to read again when a document's tables & figures are read again.
+
+    Returns (to_read, kept_good, old_tables_gone, new_tables):
+      to_read          [(fresh figure, the weak old chunk it replaces or None)]: only figures
+                       with no good description yet; a figure the image model already
+                       described is never read again (that would spend its limited requests)
+      kept_good        old figure chunks with a good description, kept as they are
+      old_tables_gone  old table chunks no longer found (tables cost no AI: kept in sync)
+      new_tables       fresh table items not stored yet
+    """
+    from app.ingestion.visuals import figure_quality, same_region
+    old_figs = [c for c in old_chunks if c.section == "figure"]
+    good = [c for c in old_figs if figure_quality(c.text) == "vision"]
+    weak = [c for c in old_figs if figure_quality(c.text) != "vision"]
+
+    def match(item, pool):
+        return next((c for c in pool if c.page_number == item.page_number
+                     and same_region(_bbox_of(c), item.bbox)), None)
+
+    to_read = []
+    for fig in (v for v in fresh if v.kind == "figure"):
+        if match(fig, good) is None:
+            to_read.append((fig, match(fig, weak)))
+
+    old_tables = [c for c in old_chunks if c.section == "table"]
+    fresh_tables = [v for v in fresh if v.kind == "table"]
+    fresh_texts = {v.chunk_text() for v in fresh_tables}
+    old_texts = {c.text for c in old_tables}
+    return (to_read, good,
+            [c for c in old_tables if c.text not in fresh_texts],
+            [v for v in fresh_tables if v.chunk_text() not in old_texts])
+
+
+def _improve_visuals(task, db, doc) -> dict:
+    """
+    "Read again" without losing anything: good figure descriptions are kept, only the weak
+    ones (text-in-the-picture or caption only) are read again, and one is replaced only when
+    the image model now describes it. If the image model is still out of requests, every
+    old description stays exactly as it was.
+    """
+    import fitz
+    doc_id, project_id, pdf_path, filename = doc.doc_id, doc.project_id, doc.file_path, doc.filename
+    old = (db.query(models.Chunk)
+           .filter(models.Chunk.doc_id == doc_id, models.Chunk.section.in_(["table", "figure"])).all())
+
+    _progress(task, 5, "finding tables & figures")
+    fresh = []
+    pdf = fitz.open(pdf_path)
+    try:
+        for i, page in enumerate(pdf):
+            scanned = len(page.get_text("text").strip()) < PDFParser.MIN_CHARS_FOR_DIGITAL
+            fresh.extend(find_visuals(page, i + 1, is_scanned=scanned))
+            if i % 25 == 0:
+                _progress(task, 5 + int(25 * i / max(1, len(pdf))), "finding tables & figures")
+    finally:
+        pdf.close()
+
+    to_read, kept_good, tables_gone, new_tables = plan_visual_upgrade(old, fresh)
+    _progress(task, 30, f"reading {len(to_read)} figure(s) again")
+    described = {id(v): v for v in _describe_visuals(task, pdf_path, [f for f, _ in to_read], filename)
+                 if v.kind == "figure"}
+
+    add_items, remove = list(new_tables), list(tables_gone)
+    improved = added = still_weak = 0
+    for fig, old_chunk in to_read:
+        result = described.get(id(fig))
+        if result is not None and result.source == "vision":
+            add_items.append(result)              # better than before: replace the weak one
+            if old_chunk is not None:
+                remove.append(old_chunk)
+                improved += 1
+            else:
+                added += 1
+        elif old_chunk is None and result is not None:
+            add_items.append(result)              # a figure not stored before (text or caption)
+            added += 1
+            still_weak += 1
+        elif old_chunk is not None:
+            still_weak += 1                       # no better reading: keep the old one as it is
+
+    chunks = Chunker().visual_chunks(doc_id, add_items)
+    _progress(task, 82, "saving")
+    with project_lock(project_id):
+        current = db.query(models.Document).filter_by(doc_id=doc_id).first()
+        if not current:
+            return {"status": "cancelled", "doc_id": doc_id}
+        try:
+            if remove:
+                ids = [c.chunk_id for c in remove]
+                db.query(models.Chunk).filter(models.Chunk.chunk_id.in_(ids)).delete(synchronize_session=False)
+                db.commit()
+                rebuild_project_indexes(db, project_id)       # stored vectors reused
+            _add_visual_chunks(db, project_id, doc_id, chunks)
+            current.visuals = "done"
+            db.commit()
+        except Exception:
+            db.rollback()
+            try:
+                rebuild_project_indexes(db, project_id)
+            except Exception as rebuild_exc:
+                logger.error(f"[read_visuals] index resync after failure also failed: {rebuild_exc}")
+            raise
+
+    _progress(task, 100, "done")
+    summary = {"status": "done", "doc_id": doc_id, "kept": len(kept_good), "improved": improved,
+               "added": added, "still_weak": still_weak,
+               "tables_added": len(new_tables), "tables_removed": len(tables_gone)}
+    logger.info(f"[read_visuals] {filename} read again: kept {len(kept_good)} good description(s), "
+                f"improved {improved}, added {added}, {still_weak} still text-only")
+    return summary
+
+
 @celery_app.task(bind=True, name="read_visuals")
-def read_visuals_task(self, doc_id: str):
+def read_visuals_task(self, doc_id: str, redo: bool = False):
     """
     Read the tables and figures of an already-indexed document and add them as new chunks.
     The document's text chunks are not touched; nothing is re-embedded except the new chunks.
+    redo=True: read them again without losing anything (see _improve_visuals).
     """
     import fitz
     db = SessionLocal()
@@ -380,6 +519,8 @@ def read_visuals_task(self, doc_id: str):
         doc = db.query(models.Document).filter_by(doc_id=doc_id).first()
         if not doc or doc.status != "indexed":
             return {"status": "skipped", "reason": "document not indexed"}
+        if redo:
+            return _improve_visuals(self, db, doc)
         if doc.visuals == "done":
             return {"status": "done", "doc_id": doc_id, "added": 0, "already": True}
         project_id, pdf_path, filename = doc.project_id, doc.file_path, doc.filename
@@ -426,26 +567,12 @@ def read_visuals_task(self, doc_id: str):
                 chunks.append(c)
 
         _progress(self, 82, "embedding")
-        texts = [c.text for c in chunks]
-        ids = [c.chunk_id for c in chunks]
-        embeddings = embedder.embed_texts(texts) if chunks else None
-
         with project_lock(project_id):
             doc = db.query(models.Document).filter_by(doc_id=doc_id).first()
             if not doc:
                 return {"status": "cancelled", "doc_id": doc_id}
             try:
-                if chunks:
-                    positions = vector_store.add_batch(project_id, embeddings, ids)
-                    vector_store.flush(project_id)
-                    bm25_store.add(project_id, texts, ids)
-                    for chunk, faiss_idx in zip(chunks, positions):
-                        db.add(models.Chunk(
-                            chunk_id=chunk.chunk_id, doc_id=doc_id, project_id=project_id,
-                            page_number=chunk.page_number, level=chunk.level, section=chunk.section,
-                            text=chunk.text, word_count=chunk.word_count, faiss_idx=faiss_idx,
-                            bbox=chunk.bbox,
-                        ))
+                _add_visual_chunks(db, project_id, doc_id, chunks)
                 doc.visuals = "done"
                 db.commit()
             except Exception:

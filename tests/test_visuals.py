@@ -239,5 +239,130 @@ class ChunkTests(unittest.TestCase):
         self.assertEqual({c.level for c in chunks}, {3})
 
 
+class ReadAgainTests(unittest.TestCase):
+    """ "Read again" keeps good descriptions and replaces a weak one only with a better one."""
+
+    def test_figure_quality(self):
+        self.assertEqual(V.figure_quality("[Figure on page 2] Figure 2: Growth\nA bar chart of five regions."), "vision")
+        self.assertEqual(V.figure_quality("[Figure on page 2]\nText in the figure: North 120 South 90"), "ocr")
+        self.assertEqual(V.figure_quality("[Figure on page 2] Figure 2: Growth"), "caption")
+
+    def test_same_region(self):
+        self.assertTrue(V.same_region((100, 100, 300, 300), (102, 101, 301, 298)))
+        self.assertFalse(V.same_region((100, 100, 300, 300), (100, 400, 300, 600)))
+
+    def test_plan(self):
+        from app.workers.tasks import plan_visual_upgrade
+        good = mock.Mock(section="figure", page_number=1, bbox="100,100,300,300",
+                         text="[Figure on page 1]\nA pie chart, 40% red.")
+        weak = mock.Mock(section="figure", page_number=2, bbox="100,100,300,300",
+                         text="[Figure on page 2]\nText in the figure: 10 20 30")
+        old_table = mock.Mock(section="table", page_number=3, bbox="0,0,10,10", text="[Table on page 3]\n| old |")
+        fresh = [V.VisualItem(1, "figure", (101, 99, 300, 301)),        # already described well
+                 V.VisualItem(2, "figure", (100, 100, 299, 300)),       # weak before: read again
+                 V.VisualItem(4, "figure", (50, 50, 200, 200)),         # new
+                 V.VisualItem(3, "table", (0, 0, 10, 10), "| new |")]
+        to_read, kept, tables_gone, new_tables = plan_visual_upgrade([good, weak, old_table], fresh)
+        self.assertEqual([(f.page_number, old) for f, old in to_read], [(2, weak), (4, None)])
+        self.assertEqual(kept, [good])
+        self.assertEqual(tables_gone, [old_table])
+        self.assertEqual([t.text for t in new_tables], ["| new |"])
+
+
+class ReadAgainJobTests(unittest.TestCase):
+    """The whole job on a real PDF, a real database and real indexes (the image model is faked)."""
+
+    def setUp(self):
+        import uuid
+        from app.storage import models
+        from app.storage.db import SessionLocal
+        self.models, self.SessionLocal = models, SessionLocal
+        self.tmp = tempfile.mkdtemp(prefix="readagain-")
+        self.pdf = os.path.join(self.tmp, "chart.pdf")
+        doc = fitz.open(); _chart_page(doc); doc.save(self.pdf); doc.close()
+        doc = fitz.open(self.pdf)
+        self.fig = [i for i in V.find_visuals(doc[0], 1) if i.kind == "figure"][0]
+        doc.close()
+        self.pid = f"readagain-{uuid.uuid4().hex[:8]}"
+        self.doc_id = str(uuid.uuid4())
+        db = SessionLocal()
+        db.add(models.Document(doc_id=self.doc_id, project_id=self.pid, filename="chart.pdf",
+                               file_path=self.pdf, status="indexed", visuals="done"))
+        db.commit(); db.close()
+        # what an earlier reading stored: the chart read as text only (image model was out)
+        self.fig.text, self.fig.source = "Text in the figure: 80 140 200 110 170", "ocr"
+        self._store([self.fig])
+        self.old_id = self._figure_chunks()[0].chunk_id
+
+    def tearDown(self):
+        from app.storage.bm25_store import bm25_store
+        from app.storage.vector_store import vector_store
+        db = self.SessionLocal()
+        db.query(self.models.Chunk).filter_by(project_id=self.pid).delete()
+        db.query(self.models.Document).filter_by(project_id=self.pid).delete()
+        db.commit(); db.close()
+        vector_store.delete_project(self.pid); bm25_store.delete_project(self.pid)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _store(self, items):
+        from app.ingestion.chunker import Chunker
+        from app.workers.tasks import _add_visual_chunks
+        db = self.SessionLocal()
+        _add_visual_chunks(db, self.pid, self.doc_id, Chunker().visual_chunks(self.doc_id, items))
+        db.commit(); db.close()
+
+    def _figure_chunks(self):
+        db = self.SessionLocal()
+        rows = db.query(self.models.Chunk).filter_by(doc_id=self.doc_id, section="figure").all()
+        db.close()
+        return rows
+
+    def _read_again(self, source, text):
+        from app.workers import tasks
+
+        def fake_describe(task, pdf_path, found, filename):
+            for f in found:
+                f.text, f.source = text, source
+            return found
+
+        db = self.SessionLocal()
+        try:
+            doc = db.query(self.models.Document).filter_by(doc_id=self.doc_id).first()
+            with mock.patch.object(tasks, "_describe_visuals", side_effect=fake_describe) as described:
+                result = tasks._improve_visuals(mock.Mock(), db, doc)
+        finally:
+            db.close()
+        return result, described
+
+    def test_a_better_description_replaces_the_weak_one(self):
+        result, _ = self._read_again("vision", "A bar chart: the third region is highest at 200.")
+        self.assertEqual((result["improved"], result["still_weak"], result["kept"]), (1, 0, 0))
+        rows = self._figure_chunks()
+        self.assertEqual(len(rows), 1)
+        self.assertNotEqual(rows[0].chunk_id, self.old_id)
+        self.assertEqual(V.figure_quality(rows[0].text), "vision")
+        self.assertIsNotNone(rows[0].faiss_idx)                      # searchable
+
+    def test_no_better_reading_keeps_the_old_one_untouched(self):
+        """The image model is still out of requests: nothing may get worse."""
+        result, _ = self._read_again("ocr", "Text in the figure: 80 140")
+        self.assertEqual((result["improved"], result["still_weak"]), (0, 1))
+        rows = self._figure_chunks()
+        self.assertEqual([r.chunk_id for r in rows], [self.old_id])
+
+    def test_a_good_description_is_never_read_again(self):
+        self._read_again("vision", "A bar chart: the third region is highest at 200.")
+        result, described = self._read_again("ocr", "Text in the figure: should not be used")
+        self.assertEqual(described.call_args.args[2], [])            # nothing sent to the model
+        self.assertEqual(result["kept"], 1)
+        self.assertEqual(V.figure_quality(self._figure_chunks()[0].text), "vision")
+
+    def test_documents_list_counts_weak_figures(self):
+        from fastapi.testclient import TestClient
+        from app.main import app
+        docs = TestClient(app).get("/documents", params={"project_id": self.pid}).json()
+        self.assertEqual(docs[0]["visuals_weak"], 1)
+
+
 if __name__ == "__main__":
-    unittest.main(argv=["visuals"], verbosity=1, exit=False)
+    unittest.main(argv=["visuals"], verbosity=1)  # exits non-zero when a test fails (CI relies on it)

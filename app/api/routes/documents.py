@@ -64,6 +64,16 @@ def list_documents(project_id: str):
             if d.content_hash and d.status != "failed":
                 originals.setdefault(d.content_hash, d)
 
+        # Figures read only as "text in the picture" or caption (the image model was busy or
+        # out of requests): the UI offers to describe them properly.
+        from app.ingestion.visuals import figure_quality
+        weak: dict = {}
+        for doc_id, text in (db.query(models.Chunk.doc_id, models.Chunk.text)
+                             .filter(models.Chunk.project_id == project_id,
+                                     models.Chunk.section == "figure").all()):
+            if figure_quality(text or "") != "vision":
+                weak[doc_id] = weak.get(doc_id, 0) + 1
+
         def _copy_of(d):
             first = originals.get(d.content_hash) if d.content_hash else None
             return first.filename if first is not None and first.doc_id != d.doc_id else None
@@ -78,6 +88,7 @@ def list_documents(project_id: str):
                 "upload_date":  d.upload_date.isoformat() if d.upload_date else None,
                 "content_hash": d.content_hash,
                 "visuals":      d.visuals,          # None (not read yet) | running | done
+                "visuals_weak": weak.get(d.doc_id, 0),  # figures with no proper description yet
                 "duplicate_of": _copy_of(d),
             }
             for d in docs
@@ -186,8 +197,10 @@ def document_page_image(doc_id: str, page: int, quote: str = "", zoom: float = 1
 def read_document_visuals(doc_id: str, redo: bool = False):
     """
     Read the tables and figures of a document uploaded before this feature existed
-    (new uploads do it automatically). `redo=true` throws away what was read before and
-    reads them again. Runs in the background; poll GET /jobs/{job_id}.
+    (new uploads do it automatically). `redo=true` reads them again WITHOUT losing anything:
+    good chart descriptions are kept, only the weak ones (text or caption only) are read
+    again, and replaced only if the image model now describes them. It also restarts a
+    reading that got stuck. Runs in the background; poll GET /jobs/{job_id}.
     """
     from app.workers.tasks import read_visuals_task
     db = SessionLocal()
@@ -201,18 +214,10 @@ def read_document_visuals(doc_id: str, redo: bool = False):
             return {"status": "running", "doc_id": doc_id}      # redo=true restarts a stuck one
         if doc.visuals == "done" and not redo:
             return {"status": "done", "doc_id": doc_id}
-        if redo:
-            with project_lock(doc.project_id):
-                db.query(models.Chunk).filter(
-                    models.Chunk.doc_id == doc_id, models.Chunk.section.in_(["table", "figure"])
-                ).delete(synchronize_session=False)
-                doc.visuals = None
-                db.commit()
-                rebuild_project_indexes(db, doc.project_id)     # stored vectors reused, no re-embedding
         doc.visuals = "running"
         db.commit()
         try:
-            task = read_visuals_task.delay(doc_id)
+            task = read_visuals_task.delay(doc_id, redo)
         except Exception:
             doc.visuals = None
             db.commit()

@@ -415,6 +415,13 @@ Cost and limits:
 - **Identical copies reuse the work**: a copy of an already-read PDF gets the same table and
   figure chunks without any AI call.
 - PDFs uploaded before this feature have a **📊 Read tables & charts** button in the sidebar.
+- **Reading again only improves things.** When some charts got only OCR text (the image model
+  was busy), the sidebar says how many and shows **✨ Describe them properly**. It sends only
+  those charts to the image model; charts that already have a good description are not read
+  again (no AI requests spent on them), and an OCR chunk is replaced only when the model now
+  really describes the chart. If the model is still busy, the old chunk stays as it was, so a
+  second reading can never make a document worse. New tables or figures found on the way are
+  added, and the indexes are rebuilt once. The document list reports this as `visuals_weak`.
 
 Measured on the internship deck: 2 tables and 9 slide visuals, all 9 described by the model,
 in 143 s. The table on slide 9 became a 5-row, 3-column Markdown table.
@@ -477,9 +484,9 @@ and the reference answer from the test questions:
   Context recall      the passages hold everything the reference answer needs
 
 Judge: RAGAS_JUDGE_MODEL (default openai/gpt-oss-20b). Groq counts limits per model, so
-judging (~10 requests a question) does not use the main model's daily requests; the answers
+judging (~12 requests a question) does not use the main model's daily requests; the answers
 being judged still cost ~4 main-model requests each. Answer relevancy compares texts with the
-app's own embedding model (local, free).
+app's own embedding model (local, free), from 3 guesses of the question per answer.
 ```
 
 Run it by hand: `docker compose exec backend python -m app.evaluation.ragas_eval --project default_project [--limit 3]`.
@@ -495,10 +502,13 @@ recall 1.00, answer relevancy 0.70 (one answer 1.00, one 0.39; see Known Limitat
 |---|---|---|
 | Every night, 02:00 India time (20:30 UTC) | Search check of every project that has test questions | none |
 | 5 minutes after PDFs are uploaded (once per burst) | Search check: did the new PDFs make search worse for the old questions? | none |
-| Every Sunday, 03:00 India time | RAGAS check (5 questions a project) | ~20 main + ~50 judge |
+| Every Sunday, 03:00 India time | RAGAS check (5 questions a project) | ~20 main + ~60 judge |
 
 **Warnings only when something gets worse:** a score that drops by 10 points or more since
-the previous run is written to the worker log and to `data/eval/alerts.log`:
+the previous run is written to the worker log and to `data/eval/alerts.log`. Only **complete**
+runs are compared, and only with the last complete run: when an AI limit cuts a run short (a
+question or a score is missing), the report says "Incomplete run: not compared", raises no
+alert, and is not used as the comparison point next week. This stops false alarms.
 
 ```
 docker compose logs worker | grep "QUALITY ALERT"
@@ -1095,10 +1105,10 @@ DocuMind/
 │   ├── test_followup.py              # 23 tests: rewriting follow-up questions for search
 │   ├── test_contradiction_reliability.py  # 52 tests: rate limits, shortlist, reviewer vote, safe saving, status
 │   ├── test_page_view.py             # 18 tests: finding and highlighting the cited sentence, the page-image endpoints
-│   ├── test_visuals.py               # 18 tests: tables -> Markdown, finding figures, image model / OCR fallback
+│   ├── test_visuals.py               # 25 tests: tables -> Markdown, finding figures, image model / OCR fallback, reading again keeps good descriptions
 │   ├── test_evaluation.py            # 18 tests: scoring, creating questions, runs, limits, endpoints
 │   ├── test_quality_frontend.py      # 10 tests: page-view captions, badges, the report table, requests
-│   ├── test_ragas_eval.py            # 16 tests: RAGAS scores, picking questions, alerts, timetable, endpoints
+│   ├── test_ragas_eval.py            # 18 tests: RAGAS scores, picking questions, alerts (complete runs only), cleaned answers, timetable, endpoints
 │   ├── test_llm_backup.py            # 15 tests: when the backup model answers, and when it must not
 │   ├── test_ai_errors.py             # 16 tests: clear messages when the AI's limit is used up, saved results kept
 │   └── test_ai_error_client.py       # 6 tests: the UI keeps and shows why an AI feature failed
@@ -1143,7 +1153,7 @@ DocuMind/
 | GET | `/projects` | Every project with documents or chats, with counts, most recently used first |
 | GET | `/chunks/{chunk_id}/page-image?quote=` | The page a citation comes from as a PNG, the quote highlighted (a table/figure outlined) |
 | GET | `/documents/{doc_id}/page-image?page=&quote=` | Any page as a PNG with `quote` highlighted (used by contradiction cards) |
-| POST | `/documents/{doc_id}/visuals` | Read the tables & figures of an older upload in the background (`redo=true`: read again) |
+| POST | `/documents/{doc_id}/visuals` | Read the tables & figures of an older upload in the background (`redo=true`: read again, improving only weak chart descriptions) |
 | GET | `/eval/questions`, `/eval/report` | The project's test questions; the newest quality report (+ the previous one's scores) |
 | POST | `/eval/questions`, `/eval/run?answers=` | Create test questions (AI); run the quality check (search only is free) |
 | GET / POST | `/eval/ragas`, `/eval/ragas/run?limit=` | Internal: the newest RAGAS report; run the RAGAS check (background job) |
@@ -1456,7 +1466,8 @@ the ✅ / ❌ next to each commit on GitHub. It can also be started by hand from
 - **Reading figures is slow on the free tier.** The image model takes about 3-4 pictures a
   minute, so a paper with 30 figures needs several minutes (in the background; the text is
   searchable at once). Over its daily cap, figures are read with OCR, which gets the labels and
-  numbers but not the meaning of a chart. Use **↻ Try again** later for a full description.
+  numbers but not the meaning of a chart. Use **✨ Describe them properly** later for a full
+  description (only those charts are read again).
 - **Only ruled tables are found as tables.** A table drawn without lines (common on slides) is
   not detected as one, but a slide is described by the image model, which reads it.
 - **Generated test questions are easy for search.** They are written from a passage and
@@ -1464,14 +1475,18 @@ the ✅ / ❌ next to each commit on GitHub. It can also be started by hand from
 - **Highlighting needs a text layer.** On a scanned page the page is shown without a highlight.
 - **RAGAS answer relevancy reads low.** It asks the judge to turn the answer back into a
   question and compares that with the real question using the app's small local embedding
-  model (MiniLM), which rates differently-worded questions as fairly far apart. A correct
-  answer ("marginalizing over B") scored 0.39. Watch its change from week to week, not its
-  exact value. The other three RAGAS scores are marked by the AI judge directly.
+  model (MiniLM), which rates differently-worded questions as fairly far apart (a near-perfect
+  rewording scores 0.89, an unrelated question 0.05). Two things make it fairer: the answer is
+  judged without citation marks like [1] and Markdown, and the judge makes 3 guesses instead of
+  one. A correct answer ("marginalizing over B") went from 0.39 to about 0.50 in tests, while an
+  off-topic answer stays near 0.06. Larger embedding models (BGE) were tried and told right
+  from wrong answers apart less well, so MiniLM is kept. Watch the change from week to week,
+  not the exact value. The other three RAGAS scores are marked by the AI judge directly.
 - **RAGAS needs real test questions.** A project whose test questions were created while the
   AI's daily limit was used up may hold only the 2 "not in the PDFs" questions; RAGAS then has
   nothing to score. Recreate them in the Quality tab (`?dev=1`) or with `--generate`.
 - **The automatic checks spend AI requests on Sundays.** The weekly RAGAS run uses about 20
-  main-model and 50 judge requests (5 questions). Set `RAGAS_QUESTIONS` lower, or
+  main-model and 60 judge requests (5 questions). Set `RAGAS_QUESTIONS` lower, or
   `AUTO_QUALITY_CHECKS=false` to turn every automatic check off.
 
 - **Project names are restricted.** They become folder names, so the API accepts only 1-64

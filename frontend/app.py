@@ -658,7 +658,22 @@ with st.sidebar:
                         st.markdown(tags, unsafe_allow_html=True)
                     # Tables & charts: read automatically for new uploads; older ones on request
                     if doc.get("visuals") == "done":
-                        st.caption("📊 Tables and charts are read too.")
+                        _weak = int(doc.get("visuals_weak") or 0)
+                        if not _weak:
+                            st.caption("📊 Tables and charts are read too.")
+                        else:
+                            st.caption(f"📊 Tables and charts are read too, but {_weak} chart(s) have only "
+                                       "their text read (the image model was busy).")
+                            if st.button("✨ Describe them properly", key=f"vis_improve_{doc['doc_id']}",
+                                         help="Reads only those charts again. Good descriptions are kept, and "
+                                              "a chart is changed only if the image model now describes it, "
+                                              "so nothing gets worse."):
+                                res = api.read_visuals(doc["doc_id"], redo=True)
+                                if res.get("error"):
+                                    st.error(f"Could not start: {res['error']}")
+                                else:
+                                    _get_docs.clear()
+                                    st.rerun()
                     elif doc.get("visuals") == "running":
                         st.caption("📊 Reading tables and charts… a few minutes (the image model "
                                    "reads only a few pictures a minute). The text is searchable already.")

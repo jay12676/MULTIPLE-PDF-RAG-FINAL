@@ -13,7 +13,7 @@ asks each one through the real chat pipeline, and lets RAGAS mark the result wit
     context_recall     do the passages contain everything the reference answer needs?
 
 Cost: about 4 requests of the main model a question (the answer being judged) and about
-10 of the judge model (settings.RAGAS_JUDGE_MODEL). Groq counts limits per model, so the
+12 of the judge model (settings.RAGAS_JUDGE_MODEL). Groq counts limits per model, so the
 judging does not use up the main model's daily requests.
 
 Reports are kept in data/eval/<project_id>/ragas/ (the newest 20). A score that drops by
@@ -25,6 +25,7 @@ import json
 import logging
 import math
 import os
+import re
 import uuid
 from collections import OrderedDict
 from datetime import datetime
@@ -52,6 +53,20 @@ _COLUMNS = {
 }
 CONTEXT_CHARS = 2000        # each passage as the judge sees it (the chat model saw the same)
 JUDGE_RETRIES = 8           # per judge request, waiting as long as Groq asks each time
+RELEVANCY_GUESSES = 3       # questions the judge writes back from each answer (averaged)
+
+_CITATION = re.compile(r"\[\d+(?:\s*[,\u2013-]\s*\d+)*\]")
+_MARKUP = re.compile(r"\*\*|__|`|^#+\s*|[\u201c\u201d\u2018\u2019\"]", re.MULTILINE)
+
+
+def clean_answer(text: str) -> str:
+    """
+    The answer as plain sentences for the judge: no citation markers ([1], [2-3]), no bold,
+    headings or quote marks. Measured on a correct answer: answer relevancy 0.38 -> 0.50,
+    while an off-topic answer stayed at 0.06 (so wrong answers are still caught).
+    """
+    text = _MARKUP.sub("", _CITATION.sub("", text or ""))
+    return re.sub(r"[ \t]+", " ", re.sub(r"\s+([.,;:!?])", r"\1", text)).strip()
 KEEP_REPORTS = 20
 
 
@@ -72,6 +87,16 @@ def latest_ragas_reports(project_id: str, n: int = 1) -> List[dict]:
         with open(path, encoding="utf-8") as f:
             out.append(json.load(f))
     return out
+
+
+def last_complete_report(project_id: str) -> Optional[dict]:
+    """The newest report in which every question was answered and every score worked out."""
+    for path in reversed(list_ragas_reports(project_id)):
+        with open(path, encoding="utf-8") as f:
+            report = json.load(f)
+        if report.get("complete", True):
+            return report
+    return None
 
 
 def _save(project_id: str, report: dict) -> str:
@@ -137,9 +162,11 @@ def _judge_llm():
     # The judge allows ~8000 tokens a minute and one RAGAS score can ask ~4000. The Groq
     # client waits as long as the service says ("try again in 5.8s") and tries again, which
     # RAGAS's own retry does not do for these calls.
+    # bypass_n: GROQ answers one reply per request ("'n' must be at most 1"), so RAGAS sends
+    # the answer-relevancy guesses as separate requests instead of asking for several at once.
     return LangchainLLMWrapper(ChatGroq(
         model=settings.RAGAS_JUDGE_MODEL, api_key=settings.GROQ_API_KEY,
-        temperature=0, max_tokens=2048, max_retries=JUDGE_RETRIES, **extra))
+        temperature=0, max_tokens=2048, max_retries=JUDGE_RETRIES, **extra), bypass_n=True)
 
 
 def _local_embeddings():
@@ -167,13 +194,14 @@ def score_samples(samples: List[dict]) -> List[Dict[str, Optional[float]]]:
     from ragas.metrics import (Faithfulness, LLMContextPrecisionWithReference, LLMContextRecall,
                                ResponseRelevancy)
     dataset = EvaluationDataset([
-        SingleTurnSample(user_input=s["question"], response=s["answer"],
+        SingleTurnSample(user_input=s["question"], response=clean_answer(s["answer"]),
                          retrieved_contexts=s["contexts"], reference=s["reference"])
         for s in samples])
     result = evaluate(
         dataset,
-        # strictness=1: Groq returns one reply per request (it does not support n > 1)
-        metrics=[Faithfulness(), ResponseRelevancy(strictness=1),
+        # Answer relevancy: the judge writes RELEVANCY_GUESSES questions back from the answer
+        # and they are compared with the real one (averaged, so the score is steadier).
+        metrics=[Faithfulness(), ResponseRelevancy(strictness=RELEVANCY_GUESSES),
                  LLMContextPrecisionWithReference(), LLMContextRecall()],
         llm=_judge_llm(), embeddings=_local_embeddings(),
         # One request at a time with patient retries: the judge allows ~8000 tokens a minute.
@@ -252,8 +280,12 @@ def run_ragas(project_id: str, limit: Optional[int] = None,
         "skipped": sum(1 for r in rows if r.get("skipped")),
         "unscored_values": sum(1 for r in judged for v in r["scores"].values() if v is None),
     })
-    previous = latest_ragas_reports(project_id, 1)
-    prev_summary = previous[0]["summary"] if previous else None
+    # Only a complete run is compared, and only with the last complete run: a run cut short
+    # by an AI limit (a few questions or scores missing) would show a "drop" that is not real.
+    complete = (summary["scored"] == summary["questions"] > 0
+                and not summary["skipped"] and not summary["unscored_values"])
+    previous = last_complete_report(project_id) if complete else None
+    prev_summary = previous["summary"] if previous else None
     change = {}
     if prev_summary:
         for key, _ in METRICS:
@@ -267,7 +299,8 @@ def run_ragas(project_id: str, limit: Optional[int] = None,
         "answer_model": settings.GROQ_MODEL,
         "summary": summary,
         "change": change,
-        "previous_at": previous[0]["created_at"] if previous else None,
+        "complete": complete,
+        "previous_at": previous["created_at"] if previous else None,
         "alerts": find_drops(change, METRICS, summary),
         "results": rows,
     }
@@ -292,6 +325,9 @@ def format_report(report: dict) -> str:
     if s.get("unscored_values"):
         lines.append(f"  {s['unscored_values']} score(s) could not be worked out "
                      f"(often the judge's per-minute or daily limit); they are left out")
+    if not report.get("complete", True):
+        lines.append("  Incomplete run: not compared with earlier runs, and no alerts raised. "
+                     "Run it again once the AI limits have refilled.")
     for alert in report.get("alerts") or []:
         lines.append(f"  ⚠ {alert}")
     return "\n".join(lines)

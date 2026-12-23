@@ -110,4 +110,4 @@ class StreamLiveTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(argv=["streaming"], verbosity=1, exit=False)
+    unittest.main(argv=["streaming"], verbosity=1)  # exits non-zero when a test fails (CI relies on it)
