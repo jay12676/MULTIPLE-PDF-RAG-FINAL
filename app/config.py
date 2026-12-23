@@ -20,6 +20,13 @@ class Settings(BaseSettings):
     MAX_VISION_FIGURES: int = 30     # image-model calls per document at most (largest figures first)
     MAX_FIGURES: int = 80            # figures kept per document (the rest of them: OCR text only)
 
+    # Internal quality checks (app/evaluation), never shown to users.
+    # RAGAS uses a separate, smaller "judge" model: Groq counts limits per model, so judging
+    # does not use up the main model's daily requests (the answers being judged still do).
+    RAGAS_JUDGE_MODEL: str = "openai/gpt-oss-20b"
+    RAGAS_QUESTIONS: int = 5         # questions per RAGAS run (~4 main + ~10 judge requests each)
+    AUTO_QUALITY_CHECKS: bool = True # nightly free search check, weekly RAGAS, search check after uploads
+
     # Chunking
     CHUNK_SIZE: int = 512
     CHUNK_OVERLAP: int = 64

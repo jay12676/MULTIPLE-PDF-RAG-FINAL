@@ -782,7 +782,13 @@ if len(_valid_ids) >= 2:
     if not st.session_state["chat_scope"]:
         st.caption("Nothing picked, so every PDF will be used.")
 
-tab_chat, tab_docs, tab_contra, tab_gaps, tab_questions, tab_insights, tab_timeline, tab_quality = st.tabs([
+# The Quality tab is a developer tool, not for everyday users: it is shown only when the
+# address has ?dev=1 (e.g. http://localhost:8501/?dev=1). It stays on for the session.
+if st.query_params.get("dev") == "1":
+    st.session_state["dev_mode"] = True
+_DEV_MODE = bool(st.session_state.get("dev_mode"))
+
+_tabs = st.tabs([
     "💬  Chat",
     "📄  Documents",
     "⚡  Contradictions",
@@ -790,8 +796,9 @@ tab_chat, tab_docs, tab_contra, tab_gaps, tab_questions, tab_insights, tab_timel
     "💡  Smart Questions",
     "🔮  Insights",
     "📅  Timeline",
-    "📏  Quality",
-])
+] + (["📏  Quality"] if _DEV_MODE else []))
+tab_chat, tab_docs, tab_contra, tab_gaps, tab_questions, tab_insights, tab_timeline = _tabs[:7]
+tab_quality = _tabs[7] if _DEV_MODE else None
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1623,7 +1630,7 @@ with tab_timeline:
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# TAB 8 — QUALITY CHECK (report card)
+# TAB 8 — QUALITY CHECK (report card) · developer mode only (?dev=1)
 # ════════════════════════════════════════════════════════════════════════════
 def _wait_for_job(job_id: str, label: str, max_seconds: int = 1800) -> dict:
     """Show a progress bar until a background job ends; returns its last status."""
@@ -1641,7 +1648,8 @@ def _wait_for_job(job_id: str, label: str, max_seconds: int = 1800) -> dict:
     return status
 
 
-with tab_quality:
+def _quality_tab():
+    """The report card; drawn only in developer mode."""
     st.markdown("### 📏 Quality check")
     st.markdown(
         '<p style="color:#A0AEC0;font-size:0.85rem;">'
@@ -1756,3 +1764,7 @@ with tab_quality:
                 st.markdown(f"- {esc(q['question'])}  \n  <span style='color:#718096;font-size:0.78rem;'>{esc(where)}{esc(facts)}</span>",
                             unsafe_allow_html=True)
 
+
+if tab_quality is not None:
+    with tab_quality:
+        _quality_tab()

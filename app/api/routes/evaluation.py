@@ -7,7 +7,10 @@ The quality check ("report card") of a project: its test questions and its repor
     POST /eval/run?project_id=...&answers=false
                                           run the check (background job; answers=true costs
                                           about 4 AI requests a question)
-Jobs are followed with GET /jobs/{job_id}.
+    GET  /eval/ragas?project_id=...       newest RAGAS report (internal: no UI shows it)
+    POST /eval/ragas/run?project_id=...&limit=5
+                                          run the RAGAS check (background job)
+Jobs are followed with GET /jobs/{job_id}. The Quality tab is shown only with ?dev=1.
 """
 from fastapi import APIRouter, HTTPException
 
@@ -57,3 +60,23 @@ def run_check(project_id: str, answers: bool = False, limit: int = 0):
         raise HTTPException(status_code=409, detail="Create the test questions first.")
     task = run_eval_task.delay(project_id, answers, limit or None)
     return {"status": "queued", "job_id": task.id, "questions": len(data["questions"])}
+
+
+@router.get("/eval/ragas")
+def get_ragas_report(project_id: str):
+    from app.evaluation.ragas_eval import latest_ragas_reports
+    check_project_id(project_id)
+    reports = latest_ragas_reports(project_id, 1)
+    return {"latest": reports[0] if reports else None}
+
+
+@router.post("/eval/ragas/run")
+def run_ragas_check(project_id: str, limit: int = 0):
+    from app.workers.tasks import run_ragas_task
+    check_project_id(project_id)
+    data = load_set(project_id)
+    if not data or not data.get("questions"):
+        raise HTTPException(status_code=409, detail="Create the test questions first.")
+    limit = max(1, min(limit, 20)) if limit else None
+    task = run_ragas_task.delay(project_id, limit)
+    return {"status": "queued", "job_id": task.id}

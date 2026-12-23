@@ -5,6 +5,9 @@ langchain-groq
 langchain-community
 langgraph
 
+# Internal quality check (app/evaluation/ragas_eval.py); 0.4 API, pinned below 0.5
+ragas>=0.4.4,<0.5
+
 # Embeddings & Re-ranking — fastembed uses ONNX runtime (NOT PyTorch),
 # which is what keeps RAM low enough to fit a 2 GB VPS.
 fastembed

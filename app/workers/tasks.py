@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 
 import numpy as np
 from langchain_groq import ChatGroq
@@ -196,6 +197,12 @@ def ingest_pdf(self, doc_id: str, pdf_path: str, project_id: str):
                 args=[project_id],
                 countdown=5,      # let gaps start first to avoid rate-limit spikes
             )
+
+        # 8d. Internal quality check (free: no AI), a few minutes later, once per burst
+        try:
+            schedule_check_after_upload(project_id)
+        except Exception as e:
+            logger.warning(f"[ingest_pdf] could not queue the quality check: {e}")
 
         return {
             "status":       "indexed",
@@ -496,6 +503,94 @@ def run_eval_task(self, project_id: str, with_answers: bool = False, limit=None)
 
     report = run(project_id, with_answers=with_answers, limit=limit, progress=on_progress)
     return {"status": "done", "summary": report["summary"]}
+
+
+# ── Automatic, internal quality checks (never shown to users) ───────────────
+# Scheduled in app/workers/celery_app.py (beat_schedule). A score that drops by 10 points
+# or more is written to the log ("[QUALITY ALERT]") and to data/eval/alerts.log.
+
+def projects_with_tests() -> list:
+    """Projects that have test questions (only those can be checked)."""
+    from app.evaluation.golden_set import EVAL_DIR
+    if not os.path.isdir(EVAL_DIR):
+        return []
+    return sorted(p for p in os.listdir(EVAL_DIR)
+                  if os.path.isfile(os.path.join(EVAL_DIR, p, "golden_set.json")))
+
+
+def _search_check(project_id: str, why: str) -> dict:
+    """The free search check (no AI requests) and an alert for any score that fell."""
+    from app.evaluation import metrics
+    from app.evaluation.alerts import find_drops, raise_alerts
+    from app.evaluation.runner import run
+    report = run(project_id, with_answers=False)
+    raise_alerts(project_id, f"search check ({why})",
+                 find_drops(report.get("change"), metrics.HEADLINE, report.get("summary")))
+    return report["summary"]
+
+
+@celery_app.task(name="quality_nightly", ignore_result=True)
+def quality_nightly_task():
+    """Every night: the free search check of every project that has test questions."""
+    for project_id in projects_with_tests():
+        try:
+            summary = _search_check(project_id, "nightly")
+            logger.info(f"[quality] nightly search check of {project_id}: {summary}")
+        except Exception as e:
+            logger.warning(f"[quality] nightly search check of {project_id} failed: {e}")
+
+
+@celery_app.task(name="quality_weekly_ragas", ignore_result=True)
+def quality_weekly_ragas_task():
+    """Once a week: the RAGAS check (a few questions, to spare the daily AI limits)."""
+    from app.evaluation.ragas_eval import format_report, run_ragas
+    for project_id in projects_with_tests():
+        try:
+            logger.info("[quality] " + format_report(run_ragas(project_id)))
+        except Exception as e:
+            logger.warning(f"[quality] weekly RAGAS check of {project_id} failed: {e}")
+
+
+@celery_app.task(name="quality_after_upload", ignore_result=True)
+def quality_after_upload_task(project_id: str):
+    """A few minutes after new PDFs: did adding them make search worse for the old questions?"""
+    try:
+        _search_check(project_id, "after an upload")
+    except Exception as e:
+        logger.warning(f"[quality] search check after upload of {project_id} failed: {e}")
+
+
+def schedule_check_after_upload(project_id: str, delay: int = 300) -> bool:
+    """
+    Queue one search check for the project, `delay` seconds from now. Several uploads in a
+    row share one check (a Redis key holds the slot). Returns True when a check was queued.
+    """
+    if not settings.AUTO_QUALITY_CHECKS or project_id not in projects_with_tests():
+        return False
+    try:
+        import redis
+        slot = redis.Redis.from_url(settings.REDIS_URL).set(
+            f"quality-after-upload:{project_id}", 1, nx=True, ex=delay)
+        if not slot:
+            return False                 # a check is already waiting for this project
+    except Exception:
+        pass                              # Redis trouble: just queue it
+    quality_after_upload_task.apply_async(args=[project_id], countdown=delay)
+    return True
+
+
+@celery_app.task(bind=True, name="run_ragas")
+def run_ragas_task(self, project_id: str, limit=None):
+    """The RAGAS check on demand (POST /eval/ragas/run); report in data/eval/<project>/ragas/."""
+    from app.evaluation.ragas_eval import run_ragas
+    _progress(self, 2, "answering")
+
+    def on_progress(done, total):
+        stage = "scoring with RAGAS" if done >= total - 1 else f"question {done} of {total - 1}"
+        _progress(self, int(100 * done / max(1, total)) - 1, stage)
+
+    report = run_ragas(project_id, limit=limit, progress=on_progress)
+    return {"status": "done", "summary": report["summary"], "alerts": report["alerts"]}
 
 
 # ── Helper ─────────────────────────────────────────────────────────────────

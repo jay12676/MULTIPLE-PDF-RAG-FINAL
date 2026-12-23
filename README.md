@@ -417,10 +417,12 @@ Cost and limits:
 Measured on the internship deck: 2 tables and 9 slide visuals, all 9 described by the model,
 in 143 s. The table on slide 9 became a 5-row, 3-column Markdown table.
 
-### Quality check (the 📏 Quality tab)
+### Quality check (internal: developer mode only)
 
 A report card for the project, so "does it work?" has a number, and a change that makes
-things worse shows up at once.
+things worse shows up at once. It is a developer tool, so everyday users never see it: the
+📏 Quality tab appears only when the address ends in `?dev=1`
+(`http://localhost:8501/?dev=1`), and the checks below also run by themselves.
 
 ```
 1. Test questions (data/eval/<project>/golden_set.json)
@@ -456,6 +458,51 @@ Measured on the 5 PDFs: 13 test questions (11 answerable). Search found the righ
 **first** result for all 11. Questions written from a passage share its wording, which makes
 them easier than real users' questions, so treat 100% as "nothing broken", and add your own
 harder questions to the file to measure more.
+
+### RAGAS check (internal, automatic)
+
+[RAGAS](https://docs.ragas.io) is the standard way to score a RAG app. It runs as an internal
+service: there is no button for it, and nothing about it is shown to users.
+
+```
+For a few answerable test questions (5 by default, taken in turn from each PDF), the real
+chat pipeline answers, and an AI judge marks the answer against the 6 passages it was given
+and the reference answer from the test questions:
+
+  Faithfulness        every claim in the answer comes from the passages (nothing made up)
+  Answer relevancy    the answer addresses the question that was asked
+  Context precision   the passages found are useful, the useful ones ranked first
+  Context recall      the passages hold everything the reference answer needs
+
+Judge: RAGAS_JUDGE_MODEL (default openai/gpt-oss-20b). Groq counts limits per model, so
+judging (~10 requests a question) does not use the main model's daily requests; the answers
+being judged still cost ~4 main-model requests each. Answer relevancy compares texts with the
+app's own embedding model (local, free).
+```
+
+Run it by hand: `docker compose exec backend python -m app.evaluation.ragas_eval --project default_project [--limit 3]`.
+Reports are kept in `data/eval/<project>/ragas/` (newest 20). It is also available as an
+internal API (`POST /eval/ragas/run`, `GET /eval/ragas`), with no button in the UI.
+
+Measured on 2 questions of the 5 PDFs: faithfulness 1.00, context precision 1.00, context
+recall 1.00, answer relevancy 0.70 (one answer 1.00, one 0.39; see Known Limitations).
+
+**What runs by itself** (the worker's built-in timetable; `AUTO_QUALITY_CHECKS=false` turns it off):
+
+| When | Check | AI requests |
+|---|---|---|
+| Every night, 02:00 India time (20:30 UTC) | Search check of every project that has test questions | none |
+| 5 minutes after PDFs are uploaded (once per burst) | Search check: did the new PDFs make search worse for the old questions? | none |
+| Every Sunday, 03:00 India time | RAGAS check (5 questions a project) | ~20 main + ~50 judge |
+
+**Warnings only when something gets worse:** a score that drops by 10 points or more since
+the previous run is written to the worker log and to `data/eval/alerts.log`:
+
+```
+docker compose logs worker | grep "QUALITY ALERT"
+cat data/eval/alerts.log
+2026-12-27 21:41 UTC [default_project] RAGAS: Faithfulness (answer sticks to the PDFs) dropped from 0.95 to 0.70
+```
 
 ---
 
@@ -952,7 +999,7 @@ full upload from about 458 s to 147 s.
 DocuMind/
 │
 ├── frontend/
-│   ├── app.py                        # the whole Streamlit UI (sidebar + 8 tabs)
+│   ├── app.py                        # the whole Streamlit UI (sidebar + 7 tabs; + Quality with ?dev=1)
 │   ├── formatting.py                 # renders an answer as safe HTML (markdown + LaTeX)
 │   └── api_client.py                 # every HTTP call to the backend, with timeouts
 │
@@ -1014,14 +1061,16 @@ DocuMind/
 │   ├── evaluation/
 │   │   ├── golden_set.py             # test questions: create (AI, checked) / load / save
 │   │   ├── metrics.py                # hit@k, MRR, fact matching, run-to-run change
-│   │   └── runner.py                 # run the check, keep the reports (also a command line)
+│   │   ├── runner.py                 # run the check, keep the reports (also a command line)
+│   │   ├── ragas_eval.py             # RAGAS scores with an AI judge (internal; also a command line)
+│   │   └── alerts.py                 # "[QUALITY ALERT]" when a score drops by 10 points or more
 │   │
 │   ├── memory/
 │   │   ├── session_manager.py        # Redis conversation history (an atomic list, no lost turns)
 │   │   └── chat_store.py             # permanent chat history in SQLite ("Past chats")
 │   │
 │   └── workers/
-│       ├── celery_app.py
+│       ├── celery_app.py             # + the timetable of the automatic quality checks
 │       └── tasks.py                  # ingest_pdf, read_visuals, quality check + gaps / contradictions / source guide
 │
 ├── tests/
@@ -1045,6 +1094,7 @@ DocuMind/
 │   ├── test_visuals.py               # 18 tests: tables -> Markdown, finding figures, image model / OCR fallback
 │   ├── test_evaluation.py            # 18 tests: scoring, creating questions, runs, limits, endpoints
 │   ├── test_quality_frontend.py      # 10 tests: page-view captions, badges, the report table, requests
+│   ├── test_ragas_eval.py            # 16 tests: RAGAS scores, picking questions, alerts, timetable, endpoints
 │   ├── test_ai_errors.py             # 16 tests: clear messages when the AI's limit is used up, saved results kept
 │   └── test_ai_error_client.py       # 6 tests: the UI keeps and shows why an AI feature failed
 │
@@ -1052,7 +1102,7 @@ DocuMind/
 │   ├── uploads/                      # raw PDFs
 │   ├── indexes/                      # FAISS + BM25 per project
 │   ├── db/                           # SQLite (dev)
-│   └── eval/<project>/               # quality check: golden_set.json + reports/ (not in git)
+│   └── eval/<project>/               # quality checks: golden_set.json + reports/ + ragas/ (not in git)
 │
 ├── Dockerfile.backend / Dockerfile.celery / Dockerfile.frontend
 ├── docker-compose.yml
@@ -1090,6 +1140,7 @@ DocuMind/
 | POST | `/documents/{doc_id}/visuals` | Read the tables & figures of an older upload in the background (`redo=true`: read again) |
 | GET | `/eval/questions`, `/eval/report` | The project's test questions; the newest quality report (+ the previous one's scores) |
 | POST | `/eval/questions`, `/eval/run?answers=` | Create test questions (AI); run the quality check (search only is free) |
+| GET / POST | `/eval/ragas`, `/eval/ragas/run?limit=` | Internal: the newest RAGAS report; run the RAGAS check (background job) |
 | GET | `/health` | Liveness check (`{"status": "ok"}`) |
 
 Conversation history is kept in Redis per `session_id`, and every answer is written to the `audit_logs` table. Neither has its own endpoint.
@@ -1179,6 +1230,10 @@ DB_DIR=data/db
 # Tables & charts (optional): the image-reading model, empty = OCR only
 VISION_MODEL=qwen/qwen3.8-27b
 MAX_VISION_FIGURES=30
+# Internal quality checks: the RAGAS judge, questions per RAGAS run, automatic runs on/off
+RAGAS_JUDGE_MODEL=openai/gpt-oss-20b
+RAGAS_QUESTIONS=5
+AUTO_QUALITY_CHECKS=true
 ```
 
 > **Pick a model your key can use.** GROQ retires models over time. `llama3-70b-8192` and
@@ -1351,9 +1406,10 @@ docker compose exec -T backend python -W ignore - < tests/test_page_view.py
 docker compose exec -T backend python -W ignore - < tests/test_visuals.py
 docker compose exec -T backend python -W ignore - < tests/test_evaluation.py
 docker compose exec -T backend python -W ignore - < tests/test_ai_errors.py
+docker compose exec -T backend python -W ignore - < tests/test_ragas_eval.py
 ```
 
-The page-view (18), tables & figures (18) and quality-check (18) tests build their own small
+The page-view (18), tables & figures (18), quality-check (18) and RAGAS (16) tests build their own small
 PDFs and use a fake image model and fake answers, so they cost no AI requests.
 
 The answer renderer (40 tests), the stream reader (6), the year detector (17), the
@@ -1377,6 +1433,17 @@ python -m unittest tests.test_answer_format tests.test_stream_client tests.test_
 - **Generated test questions are easy for search.** They are written from a passage and
   reuse its words. Add real, differently-worded questions to `golden_set.json` for a harder test.
 - **Highlighting needs a text layer.** On a scanned page the page is shown without a highlight.
+- **RAGAS answer relevancy reads low.** It asks the judge to turn the answer back into a
+  question and compares that with the real question using the app's small local embedding
+  model (MiniLM), which rates differently-worded questions as fairly far apart. A correct
+  answer ("marginalizing over B") scored 0.39. Watch its change from week to week, not its
+  exact value. The other three RAGAS scores are marked by the AI judge directly.
+- **RAGAS needs real test questions.** A project whose test questions were created while the
+  AI's daily limit was used up may hold only the 2 "not in the PDFs" questions; RAGAS then has
+  nothing to score. Recreate them in the Quality tab (`?dev=1`) or with `--generate`.
+- **The automatic checks spend AI requests on Sundays.** The weekly RAGAS run uses about 20
+  main-model and 50 judge requests (5 questions). Set `RAGAS_QUESTIONS` lower, or
+  `AUTO_QUALITY_CHECKS=false` to turn every automatic check off.
 
 - **Project names are restricted.** They become folder names, so the API accepts only 1-64
   letters, digits, `-` and `_`, starting with a letter or digit. Anything else (for example

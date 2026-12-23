@@ -19,4 +19,6 @@ RUN mkdir -p data/uploads data/indexes data/db
 
 # Single threaded worker (NOT 4 forked processes) so the ML model is loaded
 # only ONCE in memory — critical for fitting a 2 GB VPS.
-CMD ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=info", "--pool=threads", "--concurrency=2"]
+# -B also runs the timetable (beat) inside this one worker: the internal quality checks.
+# Its small state file lives in the mounted data/ folder so a restart keeps the timetable.
+CMD ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=info", "--pool=threads", "--concurrency=2", "-B", "--schedule=/app/data/celerybeat-schedule"]

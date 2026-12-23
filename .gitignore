@@ -7,6 +7,8 @@ data/indexes/
 data/db/
 # Quality check: test questions and reports quote your own PDFs
 data/eval/
+# Timetable state of the worker's built-in scheduler
+data/celerybeat-schedule*
 
 # Logs
 logs/
