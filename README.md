@@ -113,6 +113,9 @@ YOU UPLOAD A PDF
 │                                                                 │
 │  Each chunk carries:                                            │
 │    doc_id, page_number, section, level, text                    │
+│    section = the heading it falls under, even from a page       │
+│    before ("SQL Injection Feature Engineering"); search reads   │
+│    heading + text, so a list continued on a later page is found │
 └──────────────────────────────┬──────────────────────────────────┘
                                │
                                ▼
@@ -390,6 +393,38 @@ Scanned pages have no text layer: the page is shown and the app says it cannot m
 `GET /chunks/{chunk_id}/page-image?quote=...` returns the PNG (headers say which page, whether
 the text or a region was marked, and how much of the quote matched). Rendering happens on the
 backend, so the browser never needs direct access to the PDF files.
+
+### Section headings help search
+
+A section often continues on the next page, and that page alone never says what it is about.
+The SQL injection features of the Wazuh PDF start on page 12 under *"15. SQL Injection Feature
+Engineering"*; page 13 is only a list (`special_character_ratio`, `encoding_ratio`, ...), so
+search ranked a page that merely says "SQL Injection modeling" above it, and the question
+"What are three example features for SQL Injection modeling?" missed.
+
+Now every paragraph chunk remembers the heading it falls under (`app/ingestion/chunker.py`),
+and search reads **heading + text**: the vectors, the keyword index and the re-ranker. The
+stored text, citations and answers are unchanged, and the AI is told the heading too.
+
+| Detail | Rule |
+|---|---|
+| What counts as a heading | Known names ("Introduction", "Methods") and numbered titles: `15. SQL Injection Feature Engineering`, `3.2.1 Interventions as Variables`, `Chapter 4 ...` |
+| What does not | List items written as sentences, formula lines (`2. Z d-separates X from Y`), footnotes (`12 Here ...`), dates, addresses, labels ending in ":" |
+| How far it reaches | Until the next heading, at most 4 pages without being seen again (books repeat it at the top of the pages) |
+| Not added to search | Generic names ("Introduction", "Results", "Conclusions") and References / Bibliography: they say nothing about the content |
+| Older uploads | Upgraded once by themselves when the worker starts (`add_section_headings`): only changed chunks are re-embedded, chunk ids stay the same, no AI requests. Took 20 s for all 7 PDFs. |
+
+Measured with the free search check on the 2 Wazuh PDFs (9 test questions):
+
+| Score | Before | After |
+|---|---|---|
+| Search finds the right page | 86% | **100%** |
+| ...as the very first result | 43% | **57%** |
+| Ranking quality (MRR) | 0.64 | **0.75** |
+| Key facts in the evidence | 86% | **100%** |
+
+The 5-PDF project stayed at 100% on every score. ("First result" stays below 100% because the
+two Wazuh PDFs are two versions of one document: the twin page in the other PDF often comes first.)
 
 ### Tables and charts are read, not lost
 
@@ -707,6 +742,7 @@ Celery Worker picks up the job:
     Level 3: paragraph chunks — 512 tokens, 64 overlap  ← main unit
     Level 4: sentence chunks  ← for exact citations
     Each chunk stores: doc_id, page_no, level, section, text
+    section = the heading the chunk falls under (carried over to the next pages)
 ```
 
 ---
@@ -1115,6 +1151,7 @@ DocuMind/
 │   ├── test_quality_frontend.py      # 10 tests: page-view captions, badges, the report table, requests
 │   ├── test_ragas_eval.py            # 18 tests: RAGAS scores, picking questions, alerts (complete runs only), cleaned answers, timetable, endpoints
 │   ├── test_llm_backup.py            # 15 tests: when the backup model answers, and when it must not
+│   ├── test_section_headings.py      # 10 tests: what is a heading, carried to the next page, upgrade of older uploads, search finds a continued list
 │   ├── test_ai_errors.py             # 16 tests: clear messages when the AI's limit is used up, saved results kept
 │   └── test_ai_error_client.py       # 6 tests: the UI keeps and shows why an AI feature failed
 │
@@ -1443,9 +1480,10 @@ docker compose exec -T backend python -W ignore - < tests/test_evaluation.py
 docker compose exec -T backend python -W ignore - < tests/test_ai_errors.py
 docker compose exec -T backend python -W ignore - < tests/test_ragas_eval.py
 docker compose exec -T backend python -W ignore - < tests/test_llm_backup.py
+docker compose exec -T backend python -W ignore - < tests/test_section_headings.py
 ```
 
-The page-view (18), tables & figures (18), quality-check (18) and RAGAS (16) tests build their own small
+The page-view (18), tables & figures (30), quality-check (18) and RAGAS (18) tests build their own small
 PDFs and use a fake image model and fake answers, so they cost no AI requests.
 
 The answer renderer (40 tests), the stream reader (6), the year detector (17), the

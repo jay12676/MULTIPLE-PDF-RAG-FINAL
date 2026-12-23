@@ -33,6 +33,9 @@ class Document(Base):
     # Tables and figures read into chunks of their own? NULL = not yet (older upload),
     # "done" = yes. Older uploads can be read later from the sidebar ("Read tables & charts").
     visuals      = Column(String)
+    # Chunks know the heading they fall under (search reads it)? NULL = indexed before
+    # this; upgraded once in the background by add_section_headings, then "done".
+    headings     = Column(String)
 
     # queued | processing | indexed | failed
     status      = Column(String, default="queued")

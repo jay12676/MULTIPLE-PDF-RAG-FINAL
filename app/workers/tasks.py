@@ -6,7 +6,7 @@ import numpy as np
 
 from app.workers.celery_app import celery_app
 from app.ingestion.pdf_parser import PDFParser
-from app.ingestion.chunker import Chunker
+from app.ingestion.chunker import Chunker, search_text
 from app.ingestion.visuals import describe_figures, find_visuals
 from app.ingestion.embedder import embedder
 from app.storage.vector_store import vector_store
@@ -89,7 +89,8 @@ def ingest_pdf(self, doc_id: str, pdf_path: str, project_id: str):
         _progress(self, 50, "embedding")
 
         # ── 4. Embed everything (slow, CPU-bound) OUTSIDE the project lock ─
-        all_texts = [c.text      for c in chunks]
+        # search reads each chunk with its heading (see chunker.search_text)
+        all_texts = [search_text(c.text, c.section) for c in chunks]
         all_ids   = [c.chunk_id  for c in chunks]
         parts = []
 
@@ -140,6 +141,7 @@ def ingest_pdf(self, doc_id: str, pdf_path: str, project_id: str):
                         )
                     )
                 doc.status = "indexed"
+                doc.headings = "done"                # chunks carry their headings already
                 # tables & figures are read next, in the background (read_visuals)
                 doc.visuals = "running"
                 db.commit()
@@ -372,7 +374,7 @@ def _add_visual_chunks(db, project_id: str, doc_id: str, chunks: list) -> None:
     """Embed new table/figure chunks and add them to the indexes and SQLite (caller holds the lock)."""
     if not chunks:
         return
-    texts = [c.text for c in chunks]
+    texts = [search_text(c.text, c.section) for c in chunks]
     embeddings = embedder.embed_texts(texts)
     positions = vector_store.add_batch(project_id, embeddings, [c.chunk_id for c in chunks])
     vector_store.flush(project_id)
@@ -652,6 +654,108 @@ def _search_check(project_id: str, why: str) -> dict:
     raise_alerts(project_id, f"search check ({why})",
                  find_drops(report.get("change"), metrics.HEADLINE, report.get("summary")))
     return report["summary"]
+
+
+# ── Section headings for documents indexed before chunks knew them ─────────────
+
+def plan_heading_upgrade(chunker: Chunker, page_texts: list, old_chunks: list) -> dict:
+    """
+    {chunk_id: heading} for the stored paragraph chunks whose heading is now known.
+    The pages are cut into windows exactly as when they were indexed, so a stored chunk
+    is found by its page and text. A chunk that cannot be matched (an OCR page, a
+    different chunk size back then) keeps its label: nothing is guessed.
+    """
+    heading_at = {(page, window.strip()): heading
+                  for page, window, heading in chunker.page_windows(page_texts) if heading}
+    changes = {}
+    for c in old_chunks:
+        if c.level != 3 or c.section in ("table", "figure"):
+            continue
+        heading = heading_at.get((c.page_number, (c.text or "").strip()))
+        # only chunks whose search text really changes (they are re-embedded)
+        if heading and search_text(c.text, heading) != search_text(c.text, c.section):
+            changes[c.chunk_id] = heading
+    return changes
+
+
+@celery_app.task(bind=True, name="add_section_headings")
+def add_section_headings(self, doc_id: str) -> dict:
+    """
+    One-time upgrade of an older document: give its chunks their headings and re-embed
+    just those chunks (no AI requests). Chunk ids stay the same, so citations in saved
+    chats and alerts keep working.
+    """
+    import fitz
+    db = SessionLocal()
+    try:
+        doc = db.query(models.Document).filter_by(doc_id=doc_id).first()
+        if not doc or doc.status != "indexed" or doc.headings == "done":
+            return {"status": "skipped", "doc_id": doc_id}
+        project_id = doc.project_id
+        pdf = fitz.open(doc.file_path)
+        try:
+            # the same text the parser stored for digital pages (OCR pages will not match)
+            page_texts = [(i + 1, page.get_text("text").strip()) for i, page in enumerate(pdf)]
+        finally:
+            pdf.close()
+        page_texts = [(n, t) for n, t in page_texts if t]
+        old = db.query(models.Chunk).filter(models.Chunk.doc_id == doc_id, models.Chunk.level == 3).all()
+        changes = plan_heading_upgrade(Chunker(), page_texts, old)
+
+        with project_lock(project_id):
+            current = db.query(models.Document).filter_by(doc_id=doc_id).first()
+            if not current:
+                return {"status": "cancelled", "doc_id": doc_id}
+            try:
+                if changes:
+                    for c in old:
+                        if c.chunk_id in changes:
+                            c.section = changes[c.chunk_id]
+                    db.commit()
+                    # drop the changed chunks from both indexes; the rebuild adds them
+                    # back with their heading (stored vectors of all others are reused)
+                    keep = {cid for (cid,) in db.query(models.Chunk.chunk_id)
+                            .filter(models.Chunk.project_id == project_id)} - set(changes)
+                    vector_store.retain(project_id, keep)
+                    bm25_store.retain(project_id, keep)
+                    rebuild_project_indexes(db, project_id)
+                current.headings = "done"
+                db.commit()
+            except Exception:
+                db.rollback()
+                rebuild_project_indexes(db, project_id)
+                raise
+        logger.info(f"[headings] {doc.filename}: {len(changes)} chunk(s) now carry their section heading")
+        return {"status": "done", "doc_id": doc_id, "updated": len(changes)}
+    finally:
+        db.close()
+
+
+@celery_app.task(name="upgrade_old_documents", ignore_result=True)
+def upgrade_old_documents() -> int:
+    """Queue the heading upgrade for every indexed document that has not had it."""
+    db = SessionLocal()
+    try:
+        ids = [d for (d,) in db.query(models.Document.doc_id)
+               .filter(models.Document.status == "indexed", models.Document.headings.is_(None))]
+    finally:
+        db.close()
+    for doc_id in ids:
+        add_section_headings.delay(doc_id)
+    if ids:
+        logger.info(f"[headings] upgrading {len(ids)} older document(s)")
+    return len(ids)
+
+
+from celery.signals import worker_ready
+
+
+@worker_ready.connect
+def _upgrade_on_start(**_):
+    try:
+        upgrade_old_documents.delay()
+    except Exception as e:                       # never stop the worker from starting
+        logger.warning(f"[headings] could not queue the upgrade of older documents: {e}")
 
 
 @celery_app.task(name="quality_nightly", ignore_result=True)

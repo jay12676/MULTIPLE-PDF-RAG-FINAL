@@ -9,6 +9,7 @@ from app.retrieval.reranker import reranker
 from app.retrieval.chunk_filter import is_low_value_text
 from app.retrieval.context_assembler import assemble_context, RetrievedChunk
 from app.retrieval.scope import resolve_scope
+from app.ingestion.chunker import search_text
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +52,7 @@ def _retrieve_for_subq(
     # slots or show up as junk citations. Keep them only if nothing else matched.
     useful = [c for c in candidates if not is_low_value_text(c.text, c.section)]
     candidates = (useful if len(useful) >= 3 else candidates)[:25]
-    pairs = [(c.chunk_id, c.text) for c in candidates]
+    pairs = [(c.chunk_id, search_text(c.text, c.section)) for c in candidates]
     reranked = reranker.rerank(sub_q, pairs, top_k=10)
     score_map = {cid: score for cid, score in reranked}
     result = []

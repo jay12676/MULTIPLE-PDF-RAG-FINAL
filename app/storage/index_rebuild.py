@@ -31,7 +31,7 @@ def rebuild_project_indexes(db: Session, project_id: str) -> int:
     """
     with project_lock(project_id):
         rows = (
-            db.query(models.Chunk.chunk_id, models.Chunk.text)
+            db.query(models.Chunk.chunk_id, models.Chunk.text, models.Chunk.section)
             .filter(models.Chunk.project_id == project_id)
             .all()
         )
@@ -40,7 +40,8 @@ def rebuild_project_indexes(db: Session, project_id: str) -> int:
             bm25_store.delete_project(project_id)
             return 0
 
-        texts = {cid: text for cid, text in rows}
+        from app.ingestion.chunker import search_text     # what search reads: heading + text
+        texts = {cid: search_text(text, section) for cid, text, section in rows}
 
         # ── Vectors: keep what is stored, embed only what is missing ─────────
         positions, missing = vector_store.retain(project_id, set(texts))
