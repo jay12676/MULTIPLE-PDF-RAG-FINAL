@@ -10,7 +10,9 @@ The image model is replaced by a fake, so these cost no AI requests.
 import os
 import shutil
 import tempfile
+import time
 import unittest
+import uuid
 from unittest import mock
 
 import fitz
@@ -170,8 +172,13 @@ class DescribeTests(unittest.TestCase):
         self.items = [i for n, p in enumerate(doc) for i in V.find_visuals(p, n + 1)]
         doc.close()
         self._orig = (settings.VISION_MODEL, settings.MAX_VISION_FIGURES, settings.MAX_FIGURES)
+        # a key of the test's own, so the real "daily limit" notice is never touched
+        self._key = V.VISION_LIMIT_KEY
+        V.VISION_LIMIT_KEY = f"test:vision:{uuid.uuid4().hex[:8]}"
 
     def tearDown(self):
+        V.clear_vision_daily_limit()
+        V.VISION_LIMIT_KEY = self._key
         settings.VISION_MODEL, settings.MAX_VISION_FIGURES, settings.MAX_FIGURES = self._orig
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -208,6 +215,42 @@ class DescribeTests(unittest.TestCase):
         client = _fake_client(error=Exception("Rate limit reached ... tokens per day (TPD) ..."))
         kept = self._describe(client, ocr="Bars for five regions 80 140 200")
         self.assertEqual([i for i in kept if i.kind == "figure"][0].source, "ocr")
+
+    def test_daily_limit_is_recorded_for_the_sidebar_notice(self):
+        self.assertFalse(V.vision_limit_status()["daily_limit"])
+        self._describe(_fake_client(error=Exception("429 ... requests per day (RPD): Limit 1000, Used 1000")),
+                       ocr="Bars for five regions 80 140 200")
+        status = V.vision_limit_status()
+        self.assertTrue(status["daily_limit"])
+        self.assertAlmostEqual(status["since"], time.time(), delta=60)
+        ttl = V._redis().ttl(V.VISION_LIMIT_KEY)
+        self.assertTrue(0 < ttl <= V.VISION_LIMIT_NOTICE_SECONDS)       # goes away by itself
+
+    def test_a_described_picture_clears_the_notice(self):
+        V.mark_vision_daily_limit()
+        self._describe(_fake_client("A bar chart of five regions."))
+        self.assertFalse(V.vision_limit_status()["daily_limit"])
+
+    def test_a_per_minute_limit_is_not_a_daily_limit(self):
+        client = _fake_client(error=Exception("429 rate_limit ... tokens per minute (TPM) ... try again in 90s."))
+        self._describe(client, ocr="Bars for five regions 80 140 200")
+        self.assertFalse(V.vision_limit_status()["daily_limit"])
+
+    def test_redis_down_never_breaks_reading(self):
+        with mock.patch.object(V, "_redis", side_effect=ConnectionError("redis down")):
+            V.mark_vision_daily_limit(); V.clear_vision_daily_limit()
+            self.assertEqual(V.vision_limit_status(), {"daily_limit": False, "since": None})
+            kept = self._describe(_fake_client(error=Exception("tokens per day (TPD)")),
+                                  ocr="Bars for five regions 80 140 200")
+        self.assertEqual([i for i in kept if i.kind == "figure"][0].source, "ocr")
+
+    def test_ai_status_reports_the_image_model(self):
+        from fastapi.testclient import TestClient
+        from app.main import app
+        V.mark_vision_daily_limit()
+        body = TestClient(app).get("/ai/status").json()
+        self.assertTrue(body["vision"]["daily_limit"])
+        self.assertIn("backup_active", body)                              # the old fields stay
 
     def test_per_minute_limit_is_waited_out(self):
         msg = mock.MagicMock(); msg.message.content = "A bar chart."

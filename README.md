@@ -422,6 +422,11 @@ Cost and limits:
   really describes the chart. If the model is still busy, the old chunk stays as it was, so a
   second reading can never make a document worse. New tables or figures found on the way are
   added, and the indexes are rebuilt once. The document list reports this as `visuals_weak`.
+- **The sidebar says when the image model's day is used up.** The worker records it in Redis
+  (`vision:daily_limit_at`) and `GET /ai/status` reports it as `vision.daily_limit`, so under
+  each document with weak charts the sidebar shows *"⏳ The image model has used up its daily
+  requests (N min ago)… try Describe them properly again tomorrow."* The notice goes away as
+  soon as the model describes a picture again, or by itself after 12 hours.
 
 Measured on the internship deck: 2 tables and 9 slide visuals, all 9 described by the model,
 in 143 s. The table on slide 9 became a 5-row, 3-column Markdown table.
@@ -1105,7 +1110,7 @@ DocuMind/
 │   ├── test_followup.py              # 23 tests: rewriting follow-up questions for search
 │   ├── test_contradiction_reliability.py  # 52 tests: rate limits, shortlist, reviewer vote, safe saving, status
 │   ├── test_page_view.py             # 18 tests: finding and highlighting the cited sentence, the page-image endpoints
-│   ├── test_visuals.py               # 25 tests: tables -> Markdown, finding figures, image model / OCR fallback, reading again keeps good descriptions
+│   ├── test_visuals.py               # 30 tests: tables -> Markdown, finding figures, image model / OCR fallback, reading again keeps good descriptions, daily-limit notice
 │   ├── test_evaluation.py            # 18 tests: scoring, creating questions, runs, limits, endpoints
 │   ├── test_quality_frontend.py      # 10 tests: page-view captions, badges, the report table, requests
 │   ├── test_ragas_eval.py            # 18 tests: RAGAS scores, picking questions, alerts (complete runs only), cleaned answers, timetable, endpoints

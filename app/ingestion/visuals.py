@@ -270,6 +270,46 @@ Only state what is visible. Use 3-8 short sentences, no preamble.
 If it is only decorative (a logo, a background, a stock photo with no information), answer exactly: DECORATIVE"""
 
 
+# The image model's daily limit, shared by the worker (which hits it) and the API (which tells
+# the user). Kept in Redis because they are separate processes. It is cleared by the next
+# picture the model describes, and expires by itself after VISION_LIMIT_NOTICE_SECONDS.
+VISION_LIMIT_KEY = "vision:daily_limit_at"
+VISION_LIMIT_NOTICE_SECONDS = 12 * 3600
+
+
+def _redis():
+    import redis
+    return redis.Redis.from_url(settings.REDIS_URL, socket_timeout=2, socket_connect_timeout=2)
+
+
+def mark_vision_daily_limit() -> None:
+    try:
+        _redis().set(VISION_LIMIT_KEY, str(time.time()), ex=VISION_LIMIT_NOTICE_SECONDS)
+    except Exception as e:                       # a notice only: never break the reading
+        logger.warning(f"[visuals] could not record the image model's daily limit: {e}")
+
+
+def clear_vision_daily_limit() -> None:
+    try:
+        _redis().delete(VISION_LIMIT_KEY)
+    except Exception:
+        pass
+
+
+def vision_limit_status() -> dict:
+    """{"daily_limit": bool, "since": unix time or None}: has the image model used up its day?"""
+    try:
+        raw = _redis().get(VISION_LIMIT_KEY)
+    except Exception:
+        return {"daily_limit": False, "since": None}
+    if not raw:
+        return {"daily_limit": False, "since": None}
+    try:
+        return {"daily_limit": True, "since": float(raw)}
+    except ValueError:
+        return {"daily_limit": True, "since": None}
+
+
 class _VisionUnavailable(Exception):
     """Stop using the image model for this document (daily limit, model missing, auth)."""
 
@@ -308,6 +348,7 @@ def _vision_describe(png: bytes, item: VisualItem, filename: str, client) -> str
             msg = str(e)
             low = msg.lower()
             if "per day" in low or "(rpd)" in low or "(tpd)" in low:
+                mark_vision_daily_limit()
                 raise _VisionUnavailable("daily limit reached") from e
             if "model_not_found" in low or "does not exist" in low or "401" in msg or "invalid api key" in low:
                 raise _VisionUnavailable(msg[:120]) from e
@@ -372,6 +413,7 @@ def describe_figures(pdf_path: str, items: List[VisualItem], filename: str = "",
         doc.close()
 
     vision_off = {"flag": False}
+    vision_ok = {"seen": False}
     done = {"n": 0}
 
     def read(fig: VisualItem):
@@ -380,6 +422,9 @@ def describe_figures(pdf_path: str, items: List[VisualItem], filename: str = "",
         if id(fig) in vision_ids and not vision_off["flag"]:
             try:
                 text, source = _vision_describe(png, fig, filename, client), "vision"
+                if not vision_ok["seen"]:
+                    vision_ok["seen"] = True
+                    clear_vision_daily_limit()        # the model answers again: drop the notice
             except _VisionUnavailable as e:
                 vision_off["flag"] = True
                 logger.warning(f"[visuals] image model switched off for this document: {e}")

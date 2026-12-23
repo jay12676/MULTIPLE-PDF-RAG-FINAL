@@ -141,6 +141,8 @@ def health():
 
 @app.get("/ai/status", tags=["Health"])
 def ai_status():
-    """Which AI model is answering: the backup is "active" for 20 minutes after a switch."""
+    """Which AI model is answering (the backup is "active" for 20 minutes after a switch), and
+    whether the image model that describes charts has used up its daily requests."""
     from app.reasoning.llm import backup_status
-    return backup_status()
+    from app.ingestion.visuals import vision_limit_status
+    return {**backup_status(), "vision": vision_limit_status()}

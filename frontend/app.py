@@ -23,6 +23,21 @@ def _is_online() -> bool:
 def _get_ai_status() -> dict:
     return api.get_ai_status()
 
+def _vision_limit_note() -> str:
+    """A sidebar line when the image model (which describes charts) has used up its day."""
+    vision = (_get_ai_status() or {}).get("vision") or {}
+    if not vision.get("daily_limit"):
+        return ""
+    since = ""
+    if vision.get("since"):                  # "how long ago": the containers' clock is UTC
+        import time
+        minutes = max(0, int((time.time() - vision["since"]) // 60))
+        since = (f" (about {minutes // 60} hour{'s' if minutes >= 120 else ''} ago)" if minutes >= 60
+                 else f" ({minutes} min ago)")
+    return (f"⏳ The image model has used up its daily requests{since}. Charts read now get only "
+            "their text, so try **Describe them properly** again tomorrow.")
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def _get_guide(doc_id: str) -> dict:
     return api.get_source_guide(doc_id)
@@ -657,6 +672,7 @@ with st.sidebar:
                         )
                         st.markdown(tags, unsafe_allow_html=True)
                     # Tables & charts: read automatically for new uploads; older ones on request
+                    _vision_note = _vision_limit_note()
                     if doc.get("visuals") == "done":
                         _weak = int(doc.get("visuals_weak") or 0)
                         if not _weak:
@@ -664,6 +680,8 @@ with st.sidebar:
                         else:
                             st.caption(f"📊 Tables and charts are read too, but {_weak} chart(s) have only "
                                        "their text read (the image model was busy).")
+                            if _vision_note:
+                                st.caption(_vision_note)
                             if st.button("✨ Describe them properly", key=f"vis_improve_{doc['doc_id']}",
                                          help="Reads only those charts again. Good descriptions are kept, and "
                                               "a chart is changed only if the image model now describes it, "
@@ -677,6 +695,8 @@ with st.sidebar:
                     elif doc.get("visuals") == "running":
                         st.caption("📊 Reading tables and charts… a few minutes (the image model "
                                    "reads only a few pictures a minute). The text is searchable already.")
+                        if _vision_note:
+                            st.caption(_vision_note)
                         if st.button("↻ Try again", key=f"vis_redo_{doc['doc_id']}",
                                      help="Only if this has been stuck for a long time (e.g. after a restart)."):
                             res = api.read_visuals(doc["doc_id"], redo=True)
