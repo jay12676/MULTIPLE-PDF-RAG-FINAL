@@ -7,9 +7,9 @@ import logging
 from typing import Annotated, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
-from langchain_groq import ChatGroq
 
 from app.config import settings
+from app.reasoning.llm import make_llm
 from app.reasoning.ai_errors import ai_failure_message
 from app.storage.db import SessionLocal
 from app.storage import models
@@ -18,9 +18,7 @@ from app.retrieval.scope import scoped_documents
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-_llm = ChatGroq(
-    model=settings.GROQ_MODEL,
-    api_key=settings.GROQ_API_KEY,
+_llm = make_llm(
     temperature=0.3,
     max_tokens=300,
 )

@@ -137,3 +137,10 @@ app.include_router(evaluation.router,     tags=["Quality check"])
 @app.get("/health", tags=["Health"])
 def health():
     return {"status": "ok"}
+
+
+@app.get("/ai/status", tags=["Health"])
+def ai_status():
+    """Which AI model is answering: the backup is "active" for 20 minutes after a switch."""
+    from app.reasoning.llm import backup_status
+    return backup_status()

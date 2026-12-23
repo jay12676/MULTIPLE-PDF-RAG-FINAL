@@ -3,7 +3,6 @@ import logging
 import os
 
 import numpy as np
-from langchain_groq import ChatGroq
 
 from app.workers.celery_app import celery_app
 from app.ingestion.pdf_parser import PDFParser
@@ -19,12 +18,11 @@ from app.storage import models
 from app.reasoning.gap_graph import gap_chain
 from app.reasoning.contradiction_graph import contradiction_chain
 from app.config import settings
+from app.reasoning.llm import make_llm
 
 logger = logging.getLogger(__name__)
 
-_llm = ChatGroq(
-    model=settings.GROQ_MODEL,
-    api_key=settings.GROQ_API_KEY,
+_llm = make_llm(
     temperature=0,
     max_tokens=512,
 )

@@ -19,6 +19,10 @@ def _get_docs(project_id: str):
 def _is_online() -> bool:
     return api.is_online()
 
+@st.cache_data(ttl=20, show_spinner=False)
+def _get_ai_status() -> dict:
+    return api.get_ai_status()
+
 @st.cache_data(ttl=60, show_spinner=False)
 def _get_guide(doc_id: str) -> dict:
     return api.get_source_guide(doc_id)
@@ -485,6 +489,15 @@ with st.sidebar:
     if not online:
         if st.button("🔄 Reconnect", key="reconnect_btn", use_container_width=True):
             st.rerun()
+    else:
+        _ai = _get_ai_status()
+        if _ai.get("backup_active"):
+            _why = {"daily limit": "used up its daily requests",
+                    "busy": "is busy",
+                    "unreachable": "cannot be reached",
+                    "model not found": "is no longer available"}.get(_ai.get("reason"), "is unavailable")
+            st.caption(f"⚠️ Using the backup AI model: the main one {_why}. "
+                       "Answers still work, but may be a little less detailed.")
 
     st.markdown('<hr class="custom-divider">', unsafe_allow_html=True)
 

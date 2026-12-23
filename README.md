@@ -1,5 +1,7 @@
 # DocuMind — Multi-PDF RAG System
 
+[![Tests](https://github.com/jay12676/MULTIPLE-PDF-RAG-FINAL/actions/workflows/tests.yml/badge.svg)](https://github.com/jay12676/MULTIPLE-PDF-RAG-FINAL/actions/workflows/tests.yml)
+
 Upload any number of PDFs from **any topic, any field, any size, any number of pages**. DocuMind breaks every PDF into chunks, stores them in a vector database, and lets you ask questions across all of them with exact citations. It also proactively finds contradictions, knowledge gaps, and patterns — without you having to ask.
 
 > **Accepted input: PDF files only (`.pdf`)**
@@ -1047,6 +1049,8 @@ DocuMind/
 │   │   └── page_view.py              # the PDF page as an image, cited sentence highlighted
 │   │
 │   ├── reasoning/
+│   │   ├── llm.py                    # the AI model for every feature, with the backup model behind it
+│   │   ├── ai_errors.py              # plain messages when the AI cannot answer
 │   │   ├── qa_graph.py               # linear 5-node Q&A graph
 │   │   ├── nodes/                    # decompose, retrieve, aggregate, reason, format
 │   │   ├── contradiction_graph.py    # matched passages -> judge -> reviewer
@@ -1095,6 +1099,7 @@ DocuMind/
 │   ├── test_evaluation.py            # 18 tests: scoring, creating questions, runs, limits, endpoints
 │   ├── test_quality_frontend.py      # 10 tests: page-view captions, badges, the report table, requests
 │   ├── test_ragas_eval.py            # 16 tests: RAGAS scores, picking questions, alerts, timetable, endpoints
+│   ├── test_llm_backup.py            # 15 tests: when the backup model answers, and when it must not
 │   ├── test_ai_errors.py             # 16 tests: clear messages when the AI's limit is used up, saved results kept
 │   └── test_ai_error_client.py       # 6 tests: the UI keeps and shows why an AI feature failed
 │
@@ -1104,6 +1109,7 @@ DocuMind/
 │   ├── db/                           # SQLite (dev)
 │   └── eval/<project>/               # quality checks: golden_set.json + reports/ + ragas/ (not in git)
 │
+├── .github/workflows/tests.yml       # CI: every test on each push (GitHub Actions, no API key needed)
 ├── Dockerfile.backend / Dockerfile.celery / Dockerfile.frontend
 ├── docker-compose.yml
 ├── start.bat                         # Windows: launches backend, worker, frontend
@@ -1217,6 +1223,8 @@ Open the `.env` file and make sure it has your GROQ API key:
 ```env
 GROQ_API_KEY=your_groq_api_key_here
 GROQ_MODEL=openai/gpt-oss-120b
+# Backup model: answers when the main one is out of daily requests, busy or down (empty = none)
+GROQ_BACKUP_MODEL=openai/gpt-oss-20b
 REDIS_URL=redis://localhost:6379
 DATABASE_URL=sqlite:///./data/db/documind.db
 EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
@@ -1242,6 +1250,17 @@ AUTO_QUALITY_CHECKS=true
 > worked. List what your key can see with
 > `curl -s https://api.groq.com/openai/v1/models -H "Authorization: Bearer $GROQ_API_KEY"`
 > and set `GROQ_MODEL` to one of them. The default in `app/config.py` is only a fallback.
+
+> **The backup model keeps the app working.** Every AI feature goes through one helper
+> (`app/reasoning/llm.py`). When the main model has used up its daily requests, is still busy
+> after the client's own waits, cannot be reached, or no longer exists, the same request goes to
+> `GROQ_BACKUP_MODEL`. GROQ counts limits per model, so the backup has its own 100 requests a
+> day: roughly twice as many questions a day before the app stops. It never switches in the
+> middle of a streamed answer, and never for a refused API key. The sidebar shows
+> "⚠️ Using the backup AI model" for 20 minutes after a switch (`GET /ai/status`). The
+> contradiction scan waits out per-minute limits itself, so only a daily limit or an outage
+> switches it. Checked live: with the main model set to a name that does not exist, the
+> backup answered.
 
 #### Step 4 — Create Data Directories
 ```bash
@@ -1364,7 +1383,8 @@ The sidebar should show **● API Online** (green) — if it shows **● API Off
 | Port 8000 already in use | `uvicorn app.main:app --reload --port 8001` and update `BACKEND_URL` in `.env` |
 | SQLite database error | Run `mkdir -p data/db` to create the directory |
 | Answers, gaps or summaries fail with `404 model_not_found` | The `GROQ_MODEL` in `.env` was retired. Pick a current one (see the note under Step 3) and restart the backend and worker |
-| Everything that uses the model fails with `429 rate_limit_exceeded` ("requests per day") | The GROQ daily request cap is used up. The cap refills gradually (about one request per 14 minutes at 100 a day), so wait, or use a higher tier or another model in `GROQ_MODEL` |
+| Everything that uses the model fails with `429 rate_limit_exceeded` ("requests per day") | The GROQ daily request caps of both the main and the backup model are used up. They refill gradually (about one request per 14 minutes at 100 a day), so wait, or use a higher tier or other models in `GROQ_MODEL` / `GROQ_BACKUP_MODEL` |
+| The backend takes 2-3 minutes to start after a rebuild and Docker calls it `unhealthy` | The search models were downloaded again. `FASTEMBED_CACHE_PATH=/root/.cache/fastembed` (set in `docker-compose.yml`) keeps them in the `model_cache` volume; the first start after this change still downloads them once |
 | A large PDF takes minutes to index | A 487-page book takes about 2.5 minutes. Check progress with `docker compose logs worker`. Do not click Upload again: that queues a duplicate |
 | Red icon on a file in the uploader | The page was open from before a restart. Hard-refresh (Ctrl+Shift+R) and add the file again |
 
@@ -1407,6 +1427,7 @@ docker compose exec -T backend python -W ignore - < tests/test_visuals.py
 docker compose exec -T backend python -W ignore - < tests/test_evaluation.py
 docker compose exec -T backend python -W ignore - < tests/test_ai_errors.py
 docker compose exec -T backend python -W ignore - < tests/test_ragas_eval.py
+docker compose exec -T backend python -W ignore - < tests/test_llm_backup.py
 ```
 
 The page-view (18), tables & figures (18), quality-check (18) and RAGAS (16) tests build their own small
@@ -1419,6 +1440,14 @@ page-view / quality-report helpers (10) need nothing but Python, so run them fro
 ```bash
 python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year tests.test_doc_sampling tests.test_scope_frontend tests.test_quality_frontend tests.test_ai_error_client -v
 ```
+
+### Continuous integration (GitHub Actions)
+
+`.github/workflows/tests.yml` runs every test above on each push to `master` and on every pull
+request: Python 3.11, Tesseract, and a Redis service, the same as the containers. Every AI call
+in the tests is faked, so it needs no API key or secret (a placeholder key is set). The search
+models are cached between runs. The result is the **Tests** badge at the top of this README and
+the ✅ / ❌ next to each commit on GitHub. It can also be started by hand from the Actions tab.
 
 ---
 
@@ -1511,7 +1540,10 @@ python -m unittest tests.test_answer_format tests.test_stream_client tests.test_
   relevant passages to 3 of 3.
 - **Each question costs several GROQ requests** (answer, exact quotes, follow-up suggestions,
   and a rewrite for follow-ups). On a free tier with a daily request cap (100 per day for
-  `openai/gpt-oss-120b` when this was written) that is roughly 20-30 questions a day.
+  `openai/gpt-oss-120b` when this was written) that is roughly 20-30 questions a day, and
+  about as many again on the backup model.
+- **Backup answers are a little less detailed.** `openai/gpt-oss-20b` is a smaller model. It
+  is also the RAGAS judge, so the Sunday RAGAS run uses some of the same daily allowance.
 - **Upload progress is checked every 2 s, not pushed.** It runs in a Streamlit fragment, so the
   rest of the page stays responsive, but a finished job can show up to 2 s late.
 

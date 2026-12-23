@@ -11,11 +11,11 @@ import json
 import logging
 from typing import TypedDict, List
 
-from langchain_groq import ChatGroq
 from langchain_core.messages import SystemMessage, HumanMessage
 from langgraph.graph import StateGraph, END
 
 from app.config import settings
+from app.reasoning.llm import make_llm
 from app.reasoning.ai_errors import raise_if_ai_down
 from app.storage.db import SessionLocal
 from app.storage import models
@@ -23,9 +23,7 @@ from app.retrieval.scope import scoped_documents
 
 logger = logging.getLogger(__name__)
 
-_llm = ChatGroq(
-    model=settings.GROQ_MODEL,
-    api_key=settings.GROQ_API_KEY,
+_llm = make_llm(
     temperature=0.4,
     max_tokens=1200,
 )

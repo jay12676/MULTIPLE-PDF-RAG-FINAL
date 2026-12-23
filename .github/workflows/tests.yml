@@ -1,0 +1,81 @@
+# Runs every test on each push and pull request. No AI is called: every test fakes the
+# GROQ models, so no API key or secret is needed (a placeholder key is set below).
+name: Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      GROQ_API_KEY: ci-placeholder-not-a-real-key
+      REDIS_URL: redis://localhost:6379
+      FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.cache/fastembed
+      PYTHONPATH: ${{ github.workspace }}
+      PYTHONIOENCODING: utf-8
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install Tesseract (OCR)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
+
+      - name: Install Python packages
+        run: pip install -r requirements.txt
+
+      - name: Cache the search models
+        uses: actions/cache@v4
+        with:
+          path: .cache/fastembed
+          key: fastembed-${{ hashFiles('app/config.py') }}
+
+      - name: Create the data folders and the database tables
+        run: |
+          mkdir -p data/db data/uploads data/indexes data/eval
+          python -c "from app.storage.db import create_tables; create_tables()"
+
+      - name: Frontend tests (no backend needed)
+        run: |
+          python -m unittest -v tests.test_answer_format tests.test_stream_client tests.test_doc_year \
+            tests.test_doc_sampling tests.test_scope_frontend tests.test_quality_frontend \
+            tests.test_ai_error_client
+
+      - name: Backend tests
+        run: |
+          failed=""
+          for t in index_reliability project_names projects scoped_features doc_scope chat_history \
+                   session_memory streaming followup answer_check contradiction_reliability \
+                   page_view visuals evaluation ai_errors ragas_eval llm_backup; do
+            echo "::group::test_$t"
+            python -W ignore "tests/test_$t.py" || failed="$failed $t"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::Failed:$failed"
+            exit 1
+          fi

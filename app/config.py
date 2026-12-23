@@ -5,6 +5,9 @@ class Settings(BaseSettings):
     # GROQ
     GROQ_API_KEY: str
     GROQ_MODEL: str = "openai/gpt-oss-120b"
+    # Backup: answers when the main model is out of daily requests, busy or down. GROQ counts
+    # limits per model, so it has its own allowance. Empty = no backup.
+    GROQ_BACKUP_MODEL: str = "openai/gpt-oss-20b"
 
     # Redis & Database
     REDIS_URL: str = "redis://localhost:6379"

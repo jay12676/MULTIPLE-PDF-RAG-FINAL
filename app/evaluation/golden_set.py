@@ -125,9 +125,8 @@ def _clean_item(item, passage_text: str) -> Optional[dict]:
 
 
 def _ask_model(prompt: str) -> str:
-    from langchain_groq import ChatGroq
-    llm = ChatGroq(model=settings.GROQ_MODEL, api_key=settings.GROQ_API_KEY,
-                   temperature=0.2, max_tokens=1500, max_retries=2)
+    from app.reasoning.llm import make_llm
+    llm = make_llm(temperature=0.2, max_tokens=1500, max_retries=2)
     return llm.invoke(prompt).content
 
 

@@ -396,6 +396,14 @@ class APIClient:
 
     # ── Health ──────────────────────────────────────────────────────────
 
+    def get_ai_status(self) -> dict:
+        """{"backup_active": bool, "reason": ..., "main_model": ..., "backup_model": ...}; {} if unknown."""
+        try:
+            resp = requests.get(f"{self.base_url}/ai/status", timeout=3)
+        except requests.RequestException:
+            return {}
+        return _safe_json(resp, {}) if resp.ok else {}
+
     def is_online(self) -> bool:
         """Try up to 3 times (6s total) — backend may still be loading models."""
         import time

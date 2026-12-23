@@ -2,17 +2,15 @@ import json
 import logging
 import re
 
-from langchain_groq import ChatGroq
 
 from app.config import settings
+from app.reasoning.llm import make_llm
 from app.reasoning.nodes.query_contextualizer import contextualize_query
 from app.reasoning.state import QAState
 
 logger = logging.getLogger(__name__)
 
-_llm = ChatGroq(
-    model=settings.GROQ_MODEL,
-    api_key=settings.GROQ_API_KEY,
+_llm = make_llm(
     temperature=0,
 )
 

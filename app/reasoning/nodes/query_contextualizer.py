@@ -15,15 +15,13 @@ import logging
 import re
 from typing import List, Optional
 
-from langchain_groq import ChatGroq
 
 from app.config import settings
+from app.reasoning.llm import make_llm
 
 logger = logging.getLogger(__name__)
 
-_llm = ChatGroq(
-    model=settings.GROQ_MODEL,
-    api_key=settings.GROQ_API_KEY,
+_llm = make_llm(
     temperature=0,
     # This model "thinks" before it answers and the thinking counts toward the limit, so a
     # small cap cuts the question off mid-word ("What is the LPC"). Leave plenty of room.

@@ -42,23 +42,22 @@ from itertools import combinations
 from typing import TypedDict, List, Optional
 
 import groq
-from langchain_groq import ChatGroq
 from langchain_core.messages import SystemMessage, HumanMessage
 from langgraph.graph import StateGraph, END
 
 from app.config import settings
+from app.reasoning.llm import make_llm
 from app.retrieval.chunk_filter import is_low_value_text
 from app.storage.db import SessionLocal
 from app.storage import models
 
 logger = logging.getLogger(__name__)
 
-_llm = ChatGroq(
-    model=settings.GROQ_MODEL,
-    api_key=settings.GROQ_API_KEY,
+_llm = make_llm(
     temperature=0,
     max_tokens=1024,
     max_retries=0,        # retries are handled in _ask(), where limits are understood
+    on_busy=False,        # _ask() waits out per-minute limits; only a daily limit or outage switches
 )
 
 SEEDS_PER_PAIR   = 8      # passages per document pair sent to the AI judge (bounds LLM cost)
