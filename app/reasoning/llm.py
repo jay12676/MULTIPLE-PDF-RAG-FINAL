@@ -16,7 +16,11 @@ If the backup fails too, the MAIN model's error is raised, so the messages the u
 ("the AI's daily limit is used up ...") stay the same as without a backup.
 
 GROQ_BACKUP_MODEL= (empty) turns the backup off.
+
+A switch is remembered in this process and in Redis (BACKUP_SWITCH_KEY), so a switch made by the
+worker (contradiction scan, gaps, source guides) is also shown by the API's GET /ai/status.
 """
+import json
 import logging
 import threading
 import time
@@ -32,8 +36,32 @@ logger = logging.getLogger(__name__)
 
 BACKUP_NOTICE_SECONDS = 20 * 60     # the UI says "backup in use" this long after the last switch
 
+BACKUP_SWITCH_KEY = "llm:backup_switch"  # {"at": unix time, "reason": ...}, shared by API and worker
+
 _state_lock = threading.Lock()
 _last_switch = {"at": 0.0, "reason": ""}
+
+
+def _redis():
+    import redis
+    return redis.Redis.from_url(settings.REDIS_URL, socket_timeout=2, socket_connect_timeout=2)
+
+
+def _share_switch(at: float, reason: str) -> None:
+    try:
+        _redis().set(BACKUP_SWITCH_KEY, json.dumps({"at": at, "reason": reason}),
+                     ex=BACKUP_NOTICE_SECONDS)
+    except Exception as e:                       # a notice only: never break the answer
+        logger.warning(f"[llm] could not share the backup switch: {e}")
+
+
+def _shared_switch() -> dict:
+    try:
+        raw = _redis().get(BACKUP_SWITCH_KEY)
+        data = json.loads(raw) if raw else {}
+        return {"at": float(data.get("at") or 0.0), "reason": str(data.get("reason") or "")}
+    except Exception:
+        return {"at": 0.0, "reason": ""}
 
 
 def _reason(err: Exception) -> Optional[str]:
@@ -49,18 +77,24 @@ def _reason(err: Exception) -> Optional[str]:
 
 
 def _note_switch(reason: str, model: str) -> None:
+    now = time.time()
     with _state_lock:
-        first = time.time() - _last_switch["at"] > BACKUP_NOTICE_SECONDS
-        _last_switch.update(at=time.time(), reason=reason)
+        first = now - _last_switch["at"] > BACKUP_NOTICE_SECONDS
+        _last_switch.update(at=now, reason=reason)
+    _share_switch(now, reason)
     if first:
         logger.warning(f"[llm] main model {settings.GROQ_MODEL} unavailable ({reason}); "
                        f"using the backup model {model}")
 
 
 def backup_status() -> dict:
-    """For the UI: is the backup model answering right now (switched in the last 20 minutes)?"""
+    """For the UI: is the backup model answering right now (switched in the last 20 minutes,
+    in this process or in another one, e.g. the worker)?"""
     with _state_lock:
         at, reason = _last_switch["at"], _last_switch["reason"]
+    shared = _shared_switch()
+    if shared["at"] > at:
+        at, reason = shared["at"], shared["reason"]
     active = bool(settings.GROQ_BACKUP_MODEL) and at > 0 and time.time() - at < BACKUP_NOTICE_SECONDS
     return {"main_model": settings.GROQ_MODEL, "backup_model": settings.GROQ_BACKUP_MODEL or None,
             "backup_active": active, "reason": reason if active else ""}

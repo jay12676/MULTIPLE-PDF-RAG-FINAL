@@ -1150,7 +1150,7 @@ DocuMind/
 │   ├── test_evaluation.py            # 18 tests: scoring, creating questions, runs, limits, endpoints
 │   ├── test_quality_frontend.py      # 10 tests: page-view captions, badges, the report table, requests
 │   ├── test_ragas_eval.py            # 18 tests: RAGAS scores, picking questions, alerts (complete runs only), cleaned answers, timetable, endpoints
-│   ├── test_llm_backup.py            # 15 tests: when the backup model answers, and when it must not
+│   ├── test_llm_backup.py            # 20 tests: when the backup model answers, and when it must not
 │   ├── test_section_headings.py      # 10 tests: what is a heading, carried to the next page, upgrade of older uploads, search finds a continued list
 │   ├── test_ai_errors.py             # 16 tests: clear messages when the AI's limit is used up, saved results kept
 │   └── test_ai_error_client.py       # 6 tests: the UI keeps and shows why an AI feature failed
@@ -1164,7 +1164,7 @@ DocuMind/
 ├── .github/workflows/tests.yml       # CI: every test on each push (GitHub Actions, no API key needed)
 ├── Dockerfile.backend / Dockerfile.celery / Dockerfile.frontend
 ├── docker-compose.yml
-├── start.bat                         # Windows: launches backend, worker, frontend
+├── start.bat                         # Windows: launches backend, worker (+ scheduled checks), frontend
 ├── requirements.txt
 ├── .env.example
 └── README.md
@@ -1309,7 +1309,9 @@ AUTO_QUALITY_CHECKS=true
 > `GROQ_BACKUP_MODEL`. GROQ counts limits per model, so the backup has its own 100 requests a
 > day: roughly twice as many questions a day before the app stops. It never switches in the
 > middle of a streamed answer, and never for a refused API key. The sidebar shows
-> "⚠️ Using the backup AI model" for 20 minutes after a switch (`GET /ai/status`). The
+> "⚠️ Using the backup AI model" for 20 minutes after a switch (`GET /ai/status`), also when
+> the switch happened in the worker (scans, gaps, source guides): it is shared through Redis
+> (`llm:backup_switch`). The
 > contradiction scan waits out per-minute limits itself, so only a daily limit or an outage
 > switches it. Checked live: with the main model set to a name that does not exist, the
 > backup answered.

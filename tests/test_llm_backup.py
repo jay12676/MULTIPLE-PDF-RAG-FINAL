@@ -4,7 +4,10 @@ Tests for the backup AI model (app/reasoning/llm.py). No AI is called: both mode
 Run inside the backend container:
     docker compose exec -T backend python -W ignore - < tests/test_llm_backup.py
 """
+import json
+import time
 import unittest
+import uuid
 from unittest import mock
 
 import groq
@@ -50,8 +53,14 @@ def _pair(main_error=None, backup_error=None, on_busy=True, **main_kw):
 
 
 class _Reset(unittest.TestCase):
+    """Each test starts with no switch, and uses its own Redis key (never the app's real notice)."""
+
     def setUp(self):
         llm._last_switch.update(at=0.0, reason="")
+        patcher = mock.patch.object(llm, "BACKUP_SWITCH_KEY", f"test:backup_switch:{uuid.uuid4().hex}")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(lambda: llm._redis().delete(llm.BACKUP_SWITCH_KEY))
 
 
 class InvokeTests(_Reset):
@@ -151,6 +160,38 @@ class FactoryTests(unittest.TestCase):
                 self.assertIsInstance(module._llm, ModelWithBackup, module.__name__)
             self.assertFalse(contradiction_graph._llm.on_busy)    # it waits out per-minute limits itself
             self.assertTrue(reasoning_node._llm.on_busy)
+
+
+class SharedNoticeTests(_Reset):
+    """A switch in the worker must reach the API's /ai/status (they are separate processes)."""
+
+    def test_switch_is_shared_in_redis(self):
+        _pair(DAILY)[0].invoke("q")
+        data = json.loads(llm._redis().get(llm.BACKUP_SWITCH_KEY))
+        self.assertEqual(data["reason"], "daily limit")
+        self.assertGreater(llm._redis().ttl(llm.BACKUP_SWITCH_KEY), 0)
+
+    def test_switch_in_another_process_is_shown(self):
+        llm._redis().set(llm.BACKUP_SWITCH_KEY, json.dumps({"at": time.time(), "reason": "unreachable"}))
+        status = backup_status()                       # this process never switched
+        self.assertTrue(status["backup_active"])
+        self.assertEqual(status["reason"], "unreachable")
+
+    def test_newest_switch_wins(self):
+        llm._redis().set(llm.BACKUP_SWITCH_KEY, json.dumps({"at": time.time() - 60, "reason": "busy"}))
+        llm._last_switch.update(at=time.time(), reason="daily limit")
+        self.assertEqual(backup_status()["reason"], "daily limit")
+
+    def test_old_shared_switch_is_not_shown(self):
+        old = time.time() - llm.BACKUP_NOTICE_SECONDS - 5
+        llm._redis().set(llm.BACKUP_SWITCH_KEY, json.dumps({"at": old, "reason": "busy"}))
+        self.assertFalse(backup_status()["backup_active"])
+
+    def test_redis_down_still_works(self):
+        with mock.patch.object(llm, "_redis", side_effect=ConnectionError("down")):
+            model, _, _ = _pair(DAILY)
+            self.assertEqual(model.invoke("q"), "backup answer")
+            self.assertEqual(backup_status()["reason"], "daily limit")
 
 
 class FeatureTests(_Reset):

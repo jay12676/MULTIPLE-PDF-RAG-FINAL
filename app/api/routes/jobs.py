@@ -7,7 +7,7 @@ router = APIRouter()
 @router.get("/jobs/{job_id}")
 def get_job_status(job_id: str):
     """
-    Streamlit polls this endpoint every second to update the progress bar.
+    Streamlit polls this endpoint about every 2 seconds to update the progress bar.
 
     Possible responses:
       queued      → job is waiting for a worker
