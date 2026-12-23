@@ -56,9 +56,11 @@ class ProjectListTests(unittest.TestCase):
         listed = [p["project_id"] for p in self.client.get("/projects").json()]
         self.assertLess(listed.index(self.docs_only), listed.index(self.chats_only))   # newest first
 
-    def test_real_project_is_listed(self):
+    def test_old_project_is_listed(self):
+        # Self-contained (a fresh CI machine has no real projects): an old project still shows up
+        self._doc(self.docs_only, "indexed", datetime(2020, 1, 1))
         ids = [p["project_id"] for p in self.client.get("/projects").json()]
-        self.assertIn("default_project", ids)
+        self.assertIn(self.docs_only, ids)
 
 
 if __name__ == "__main__":
