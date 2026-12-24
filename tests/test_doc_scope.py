@@ -231,7 +231,8 @@ class PageQuestionTests(_DbCase):
         from app.retrieval.context_assembler import assemble_context
         doc, ids = self._doc_with_pages("deck.pdf", [1, 2, 3])
         found = assemble_context([(ids[1], 1.0), (ids[2], 0.9)])       # search alone: pages 1, 2
-        out = self._ask("What does the chart on page 3 show?", [doc], found)
+        # a topic ("rainfall") besides the page: the normal search keeps its place behind the page
+        out = self._ask("What does the rainfall chart on page 3 show?", [doc], found)
         pages = [c.page_number for c in out["retrieved_chunks"]]
         self.assertEqual(pages[0], 3)
         self.assertEqual(sorted(pages), [1, 2, 3])                       # the rest is kept behind it

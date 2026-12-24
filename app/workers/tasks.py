@@ -142,7 +142,7 @@ def ingest_pdf(self, doc_id: str, pdf_path: str, project_id: str):
                         )
                     )
                 doc.status = "indexed"
-                doc.headings = "done"                # chunks carry their headings already
+                doc.headings = HEADINGS_DONE         # chunks carry their headings already
                 # tables & figures are read next, in the background (read_visuals)
                 doc.visuals = "running"
                 doc.visuals_started = datetime.utcnow()
@@ -663,6 +663,30 @@ def _search_check(project_id: str, why: str) -> dict:
 
 # ── Section headings for documents indexed before chunks knew them ─────────────
 
+# Document.headings: NULL = indexed before headings; "done" = headings, but section labels
+# from before they stopped after MAX_HEADING_PAGES; HEADINGS_DONE = current.
+HEADINGS_DONE = "labels-2"
+
+
+def plan_label_fixes(chunker: Chunker, page_texts: list, old_chunks: list) -> dict:
+    """
+    {chunk_id: label} for stored paragraph chunks whose section LABEL is out of date but whose
+    search text stays the same (e.g. "bibliography" -> "main" on a chapter: both are left out of
+    search text). These need only a database update, no re-embedding.
+    """
+    sections = chunker._detect_sections(page_texts) if page_texts else []
+    label_at = {(page, window.strip()): heading or chunker._section_for_page(page, sections)
+                for page, window, heading in chunker.page_windows(page_texts)}
+    fixes = {}
+    for c in old_chunks:
+        if c.level != 3 or c.section in ("table", "figure"):
+            continue
+        label = label_at.get((c.page_number, (c.text or "").strip()))
+        if label and label != c.section and search_text(c.text, label) == search_text(c.text, c.section):
+            fixes[c.chunk_id] = label
+    return fixes
+
+
 def plan_heading_upgrade(chunker: Chunker, page_texts: list, old_chunks: list) -> dict:
     """
     {chunk_id: heading} for the stored paragraph chunks whose heading is now known.
@@ -694,7 +718,7 @@ def add_section_headings(self, doc_id: str) -> dict:
     db = SessionLocal()
     try:
         doc = db.query(models.Document).filter_by(doc_id=doc_id).first()
-        if not doc or doc.status != "indexed" or doc.headings == "done":
+        if not doc or doc.status != "indexed" or doc.headings == HEADINGS_DONE:
             return {"status": "skipped", "doc_id": doc_id}
         project_id = doc.project_id
         pdf = fitz.open(doc.file_path)
@@ -705,13 +729,19 @@ def add_section_headings(self, doc_id: str) -> dict:
             pdf.close()
         page_texts = [(n, t) for n, t in page_texts if t]
         old = db.query(models.Chunk).filter(models.Chunk.doc_id == doc_id, models.Chunk.level == 3).all()
-        changes = plan_heading_upgrade(Chunker(), page_texts, old)
+        chunker = Chunker()
+        changes = plan_heading_upgrade(chunker, page_texts, old)
+        labels = {cid: label for cid, label in plan_label_fixes(chunker, page_texts, old).items()
+                  if cid not in changes}
 
         with project_lock(project_id):
             current = db.query(models.Document).filter_by(doc_id=doc_id).first()
             if not current:
                 return {"status": "cancelled", "doc_id": doc_id}
             try:
+                for c in old:                    # label only: same search text, no re-embedding
+                    if c.chunk_id in labels:
+                        c.section = labels[c.chunk_id]
                 if changes:
                     for c in old:
                         if c.chunk_id in changes:
@@ -724,14 +754,15 @@ def add_section_headings(self, doc_id: str) -> dict:
                     vector_store.retain(project_id, keep)
                     bm25_store.retain(project_id, keep)
                     rebuild_project_indexes(db, project_id)
-                current.headings = "done"
+                current.headings = HEADINGS_DONE
                 db.commit()
             except Exception:
                 db.rollback()
                 rebuild_project_indexes(db, project_id)
                 raise
-        logger.info(f"[headings] {doc.filename}: {len(changes)} chunk(s) now carry their section heading")
-        return {"status": "done", "doc_id": doc_id, "updated": len(changes)}
+        logger.info(f"[headings] {doc.filename}: {len(changes)} chunk(s) now carry their section heading, "
+                    f"{len(labels)} section label(s) corrected")
+        return {"status": "done", "doc_id": doc_id, "updated": len(changes), "relabelled": len(labels)}
     finally:
         db.close()
 
@@ -747,7 +778,8 @@ def upgrade_old_documents() -> int:
     try:
         indexed = models.Document.status == "indexed"
         ids = [d for (d,) in db.query(models.Document.doc_id)
-               .filter(indexed, models.Document.headings.is_(None))]
+               .filter(indexed, (models.Document.headings.is_(None))
+                       | (models.Document.headings != HEADINGS_DONE))]
         unnumbered = [d for (d,) in db.query(models.Document.doc_id)
                       .filter(indexed, models.Document.page_numbers.is_(None))]
     finally:

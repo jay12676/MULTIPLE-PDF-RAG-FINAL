@@ -149,7 +149,47 @@ class DbTests(unittest.TestCase):
         with mock.patch.object(rn, "_retrieve_for_subq", return_value=[]):
             out = rn.retriever_node({"project_id": self.pid, "sub_questions": ["q"], "doc_ids": [doc],
                                      "standalone_query": "Explain slide 10"})
-        self.assertEqual(sorted(c.page_number for c in out["retrieved_chunks"]), [21, 22])
+        # the slide's own pages, then the page after them (the slide's text often continues)
+        self.assertEqual(sorted(c.page_number for c in out["retrieved_chunks"]), [21, 22, 23])
+
+    def test_page_only_question_uses_the_page_and_the_next_not_search_noise(self):
+        from app.reasoning.nodes import retriever_node as rn
+        from app.retrieval.context_assembler import RetrievedChunk
+        doc = self._doc([1, 2, 23, 24, 25], PN.to_json({23: 1, 24: 2, 25: 3}))
+        noise = RetrievedChunk("noise", doc, "deck.pdf", "deck", 445, "figure", "[Figure on page 445]", 5.0)
+        with mock.patch.object(rn, "_retrieve_for_subq", return_value=[noise]):
+            out = rn.retriever_node({"project_id": self.pid, "sub_questions": ["q"], "doc_ids": [doc],
+                                     "standalone_query": "What is on page 1?"})
+        pages = [c.page_number for c in out["retrieved_chunks"]]
+        self.assertEqual(pages[:2], [1, 23] if pages[0] == 1 else [23, 1])   # PDF page 1, book page 1
+        self.assertIn(24, pages)                                     # the page after book page 1
+        self.assertNotIn(445, pages)                                 # no search noise
+
+    def test_question_with_a_topic_keeps_the_normal_search(self):
+        from app.reasoning.nodes import retriever_node as rn
+        from app.retrieval.context_assembler import RetrievedChunk
+        doc = self._doc([3, 9])
+        found = RetrievedChunk("found", doc, "deck.pdf", "deck", 9, "main", "the rainfall results", 5.0)
+        with mock.patch.object(rn, "_retrieve_for_subq", return_value=[found]):
+            out = rn.retriever_node({"project_id": self.pid, "sub_questions": ["q"], "doc_ids": [doc],
+                                     "standalone_query": "What rainfall result is on page 3?"})
+        self.assertEqual([c.page_number for c in out["retrieved_chunks"]], [3, 9])
+
+    def test_page_only_wording(self):
+        from app.reasoning.nodes.retriever_node import is_page_only
+        for q in ("What is on page 1?", "Explain slide 10", "What does the chart on page 5 show?",
+                  "Summarize pages 3-5", "Describe slide 4 please"):
+            with self.subTest(q=q):
+                self.assertTrue(is_page_only(q))
+        for q in ("What does page 12 say about SQL injection?", "What is the main result on page 3?",
+                  "What is LPCMCI?", "What is on the cover?"):
+            with self.subTest(q=q):
+                self.assertFalse(is_page_only(q))
+
+    def test_the_ai_is_told_what_a_printed_number_is(self):
+        from app.reasoning.nodes.reasoning_node import _SYSTEM
+        self.assertIn("printed number", _SYSTEM)
+        self.assertIn("Slide N", _SYSTEM)
 
     def test_evidence_shows_the_printed_number(self):
         from app.reasoning.nodes.aggregator_node import aggregator_node, page_label

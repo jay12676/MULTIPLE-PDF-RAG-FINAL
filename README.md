@@ -451,6 +451,22 @@ reads says *"Page 21 (printed number 10)"*, so it can answer in your numbers. Ch
 *"Explain slide 10"* on LPCMCI cited PDF pages 21-24, the four builds of slide 10, at 80%
 confidence.
 
+**Asking only "what is on page N?"** Such a question names no topic, so the normal search found
+only noise (figure captions containing the word "page"), and the answer said "not covered" at 20%
+even though book page 1 was found. Now a question about a page or slide with no other topic
+(`is_page_only`) gets that page and the PDF page right after it (its text often continues), and no
+search filler. The AI is also told what *"printed number"* means: "slide N" is the slide printed N;
+"page N" can be the PDF page or the printed page, and it says which is which. Checked live:
+*"What is on page 1?"* on Pearl now answers *"Page 1 contains the opening of Chapter One…"*,
+citing PDF page 23, 85% confidence (was "I couldn't find this", 20%).
+
+**Section labels stop after 4 pages too.** A known section name ("Introduction", "Bibliography")
+used to label every later page until the next one: a book's table of contents lists
+"Bibliography", so Pearl's pages 17-65, Chapter 1 included, were labelled "bibliography". The
+label now stops after 4 pages, like headings. Older documents were corrected once when the worker
+started (Pearl: 541 labels, LPCMCI 29), without re-embedding: these labels are not part of the
+search text. The free search check stayed at 100%.
+
 Slides, and many PDFs, never write "Figure 3" (LPCMCI has no figure numbers at all), so
 *"What does figure 3 say?"* cannot be answered. The "not in your PDFs" warning then says so and
 suggests asking about the page instead.
@@ -1186,8 +1202,8 @@ DocuMind/
 │   ├── test_quality_frontend.py      # 10 tests: page-view captions, badges, the report table, requests
 │   ├── test_ragas_eval.py            # 18 tests: RAGAS scores, picking questions, alerts (complete runs only), cleaned answers, timetable, endpoints
 │   ├── test_llm_backup.py            # 28 tests: when the backup model answers, and when it must not; the other provider behind both GROQ models
-│   ├── test_page_numbers.py          # 13 tests: printed page / slide numbers (labels, margins), "slide 10" finds it, upgrade of older uploads
-│   ├── test_section_headings.py      # 10 tests: what is a heading, carried to the next page, upgrade of older uploads, search finds a continued list
+│   ├── test_page_numbers.py          # 17 tests: printed page / slide numbers (labels, margins), page-only questions, "slide 10" finds it, upgrade of older uploads
+│   ├── test_section_headings.py      # 12 tests: what is a heading, section labels stop after 4 pages, carried to the next page, upgrade of older uploads, search finds a continued list
 │   ├── test_ai_errors.py             # 16 tests: clear messages when the AI's limit is used up, saved results kept
 │   └── test_ai_error_client.py       # 6 tests: the UI keeps and shows why an AI feature failed
 │

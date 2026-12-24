@@ -23,6 +23,25 @@ MAX_ASKED_PAGES = 5      # "pages 1-300" is not a page question
 PAGE_SLOTS      = 4      # of the 6 evidence slots, at most this many go to the named pages
 
 
+# Words that ask about a page without naming a topic: "What is on page 1?", "Explain slide 10".
+# Whatever else a question says is a topic, and then the normal search keeps its place.
+_PAGE_ONLY_WORDS = {
+    "what", "whats", "what's", "is", "are", "was", "on", "in", "of", "at", "the", "a", "an", "this",
+    "that", "there", "does", "do", "say", "says", "said", "show", "shows", "shown", "explain",
+    "describe", "summarize", "summarise", "summary", "tell", "me", "us", "about", "give", "please",
+    "can", "could", "you", "written", "content", "contents", "it", "mean", "means", "chart", "charts",
+    "figure", "figures", "diagram", "diagrams", "table", "tables", "picture", "image", "and", "to",
+    "page", "pages", "slide", "slides", "p", "pp", "pg", "happens", "covered", "covers", "discussed",
+}
+
+
+def is_page_only(question: str) -> bool:
+    """True when the question asks what is on a page or slide and names no other topic."""
+    rest = _PAGE_REF.sub(" ", question or "")
+    words = re.findall(r"[a-z']+", rest.lower())
+    return bool(pages_in_question(question)) and all(w in _PAGE_ONLY_WORDS for w in words)
+
+
 def asks_for_slide(question: str) -> bool:
     return bool(re.search(r"\bslides?\s*\d", question or "", re.IGNORECASE))
 
@@ -54,6 +73,28 @@ def target_pages(pages: List[int], stored_numbers: Optional[str], slide: bool = 
     printed = {p for n in pages for p in pdf_pages_for(stored_numbers, n)}
     own = set() if (slide and printed) else set(pages)
     return own | printed
+
+
+def _next_page_chunks(project_id: str, found: List[RetrievedChunk],
+                      allowed: Optional[Set[str]]) -> List[RetrievedChunk]:
+    """The passages of the PDF page right after each found one (in the same document)."""
+    from app.storage.db import SessionLocal
+    from app.storage import models
+    wanted = {(c.doc_id, c.page_number + 1) for c in found}
+    if not wanted:
+        return []
+    db = SessionLocal()
+    try:
+        rows = (db.query(models.Chunk.chunk_id, models.Chunk.doc_id, models.Chunk.page_number)
+                .filter(models.Chunk.project_id == project_id,
+                        models.Chunk.doc_id.in_({d for d, _ in wanted}),
+                        models.Chunk.page_number.in_({p for _, p in wanted}),
+                        models.Chunk.level == 3).all())
+    finally:
+        db.close()
+    ids = [cid for cid, doc_id, page in sorted(rows, key=lambda r: r[2])
+           if (doc_id, page) in wanted and (allowed is None or cid in allowed)]
+    return assemble_context([(cid, 0.0) for cid in ids])
 
 
 def _page_chunks(project_id: str, pages: List[int], allowed: Optional[Set[str]],
@@ -178,10 +219,20 @@ def retriever_node(state: QAState) -> QAState:
                 for c in on_page:
                     c.score = scores.get(c.chunk_id, c.score)
                 on_page.sort(key=lambda c: c.score, reverse=True)
-                picked = on_page[:PAGE_SLOTS]
-                rest = [c for c in _dedupe_by_text(ranked)
-                        if c.chunk_id not in {p.chunk_id for p in picked}]
-                final_chunks = _dedupe_by_text(picked + rest)[:6]
+                if is_page_only(question):
+                    # "What is on page 1?" has no topic, so the normal search only finds noise
+                    # (figure captions that say "page"): use the page itself, then the next page,
+                    # where its text often continues.
+                    picked = on_page[:6]
+                    if len(picked) < 6:
+                        nxt = _next_page_chunks(project_id, picked, allowed)
+                        picked = _dedupe_by_text(picked + nxt)
+                    final_chunks = picked[:6]
+                else:
+                    picked = on_page[:PAGE_SLOTS]
+                    rest = [c for c in _dedupe_by_text(ranked)
+                            if c.chunk_id not in {p.chunk_id for p in picked}]
+                    final_chunks = _dedupe_by_text(picked + rest)[:6]
         except Exception as e:                    # never lose the normal answer over this
             logger.warning(f"Page lookup failed: {e}")
 

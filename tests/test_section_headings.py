@@ -183,7 +183,8 @@ class UpgradeJobTests(unittest.TestCase):
         result = add_section_headings.apply(args=[self.doc_id]).get()
         after, flag = self._chunks()
         self.assertEqual(result["status"], "done")
-        self.assertEqual(flag, "done")
+        from app.workers.tasks import HEADINGS_DONE
+        self.assertEqual(flag, HEADINGS_DONE)
         self.assertEqual(after[2], (before[2][0], "SQL Injection Feature Engineering"))   # same chunk id
         # Page 1 (the start of the same section) may stay first; the list on page 2 must now
         # beat page 3, which only says the words "SQL Injection modeling", and the re-ranker
@@ -209,7 +210,41 @@ class UpgradeJobTests(unittest.TestCase):
     def test_new_uploads_are_marked_done(self):
         from app.workers import tasks
         src = open(tasks.__file__, encoding="utf-8").read()
-        self.assertIn('doc.headings = "done"', src)
+        self.assertIn("doc.headings = HEADINGS_DONE", src)
+
+
+class SectionLabelTests(unittest.TestCase):
+    """A known section name ("Bibliography" in a table of contents) must not label every later page."""
+
+    def _pages(self):
+        toc = "Contents\nPreface\nIntroduction\nBibliography\nIndex"
+        body = ("Causal models describe how variables respond to interventions, and this chapter builds "
+                "the probability background needed for the rest of the book. ") * 4
+        return [(1, toc)] + [(p, f"Chapter text page {p}. " + body) for p in range(2, 12)]
+
+    def test_label_stops_after_a_few_pages(self):
+        from app.ingestion.chunker import MAX_HEADING_PAGES
+        chunker = Chunker()
+        pages = self._pages()
+        sections = chunker._detect_sections(pages)
+        self.assertEqual(chunker._section_for_page(1 + MAX_HEADING_PAGES, sections), "bibliography")
+        self.assertEqual(chunker._section_for_page(2 + MAX_HEADING_PAGES, sections), "main")
+        labels = {c.page_number: c.section for c in chunker.chunk_document("d", [
+            mock.Mock(page_number=p, text=t, has_tables=False, is_scanned=False, visuals=[])
+            for p, t in pages])
+            if c.level == 3}
+        self.assertEqual(labels[11], "main")
+
+    def test_old_labels_are_fixed_without_re_embedding(self):
+        from app.workers.tasks import plan_heading_upgrade, plan_label_fixes
+        chunker = Chunker()
+        pages = self._pages()
+        stored = [mock.Mock(chunk_id=f"c{p}", level=3, page_number=p, section="bibliography",
+                            text=w) for p, w, _ in chunker.page_windows(pages)]
+        fixes = plan_label_fixes(chunker, pages, stored)
+        self.assertEqual(fixes.get("c11"), "main")              # far from the contents page
+        self.assertNotEqual(fixes.get("c3"), "main")            # still within the 4 pages
+        self.assertEqual(plan_heading_upgrade(chunker, pages, stored), {})   # nothing re-embedded
 
 
 class RerankerSeesTheHeadingTests(unittest.TestCase):

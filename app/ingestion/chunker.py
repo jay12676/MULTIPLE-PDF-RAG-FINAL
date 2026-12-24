@@ -338,9 +338,16 @@ class Chunker:
     def _section_for_page(
         self, page_num: int, sections: List[Tuple[str, str, int]]
     ) -> str:
-        """Return the section that was active on the given page."""
-        result = "main"
+        """
+        The known section ("introduction", "references", ...) active on the given page, or
+        "main". Like a heading, it stops applying MAX_HEADING_PAGES pages after it started:
+        a book's table of contents lists "Bibliography", and without the limit every later
+        page was labelled "bibliography" (Pearl: pages 17-65, Chapter 1 included).
+        """
+        result, started = "main", None
         for name, _, section_page in sections:
             if section_page <= page_num:
-                result = name
+                result, started = name, section_page
+        if started is not None and page_num - started > MAX_HEADING_PAGES:
+            return "main"
         return result
