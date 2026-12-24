@@ -1,5 +1,6 @@
 # Runs every test on each push and pull request. No AI is called: every test fakes the
 # GROQ models, so no API key or secret is needed (a placeholder key is set below).
+# On a push to master, the "deploy" job then puts the new code live (see the end of this file).
 name: Tests
 
 on:
@@ -80,3 +81,27 @@ jobs:
             echo "::error::Failed:$failed"
             exit 1
           fi
+
+  # Puts master live on the server, only after every test above has passed.
+  # The server pulls the code, rebuilds the images and restarts the app; .env and data/ stay.
+  deploy:
+    needs: tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: deploy
+      cancel-in-progress: false
+    steps:
+      - name: Deploy to the server
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/deploy_key
+          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 \
+            "deploy@$HOST" "sudo /opt/documind/deploy.sh"
