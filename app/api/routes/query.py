@@ -8,7 +8,7 @@ from pydantic import BaseModel, field_validator
 
 from app.config import settings
 from app.reasoning.ai_errors import ai_failure_message
-from app.memory import chat_store
+from app.memory import answer_cache, chat_store
 from app.memory.session_manager import MAX_MESSAGES, session_manager
 from app.reasoning.nodes.formatter_node import formatter_node
 from app.reasoning.nodes.reasoning_node import stream_answer
@@ -31,6 +31,8 @@ class QueryRequest(BaseModel):
     stream:     bool = True
     # Ask only about these documents (their doc_ids). None or empty = every document.
     doc_ids:    Optional[List[str]] = None
+    # True: answer afresh even if this question was answered before (the new answer is kept)
+    fresh:      bool = False
 
     @field_validator("project_id")
     @classmethod
@@ -69,7 +71,10 @@ def query(req: QueryRequest):
     except Exception as e:
         logger.warning(f"Could not read saved chat history: {e}")
 
-    # 2. Build initial LangGraph state
+    # 2. Asked before about the same documents? Then the saved answer, instantly (no AI)
+    cache_key, cached = _cache_lookup(req, history)
+
+    # 3. Build initial LangGraph state
     initial_state = {
         "user_query":           req.question,
         "project_id":           req.project_id,
@@ -90,26 +95,32 @@ def query(req: QueryRequest):
         "follow_up_questions":  [],
     }
 
-    # 3a. Streaming: the pipeline runs INSIDE the response generator so the
+    # 4a. Streaming: the pipeline runs INSIDE the response generator so the
     #     browser receives words while the model is still writing them.
     if req.stream:
         return StreamingResponse(
-            _stream_live(req, initial_state),
+            _stream_cached(req, cached) if cached else _stream_live(req, initial_state, cache_key),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    # 3b. Non-streaming JSON: run LangGraph (decompose > retrieve > aggregate > reason > format)
+    if cached:
+        result = _cached_result(cached)
+        _remember(req, result, from_cache=True)
+        return {"answer": result["final_answer"], "citations": result["citations"],
+                "confidence": result["confidence"], "confidence_detail": result["confidence_detail"],
+                "follow_up_questions": result["follow_up_questions"], "cached": True}
+
+    # 4b. Non-streaming JSON: run LangGraph (decompose > retrieve > aggregate > reason > format)
     try:
         result = qa_chain.invoke(initial_state)
     except Exception as e:
         logger.error(f"Query pipeline failed: {e}", exc_info=True)
         return {"answer": _error_message(e), "citations": [], "confidence": 0.0, "follow_up_questions": []}
 
-    # 4. Save turn to session memory, the chat history, then the audit log
-    session_manager.add_turn(req.session_id, req.question, result["final_answer"])
-    _save_chat(req, result)
-    _save_audit(req, result)
+    # 5. Save turn to session memory, the chat history, then the audit log
+    _remember(req, result)
+    answer_cache.put(cache_key, result)
 
     return {
         "answer":              result["final_answer"],
@@ -126,7 +137,7 @@ def _sse(payload: dict) -> str:
     return f"data: {json.dumps(payload)}\n\n"
 
 
-def _stream_live(req: QueryRequest, state: dict):
+def _stream_live(req: QueryRequest, state: dict, cache_key: str = ""):
     """
     Runs the whole pipeline and yields Server-Sent Events as it goes.
 
@@ -175,11 +186,70 @@ def _stream_live(req: QueryRequest, state: dict):
         yield "data: [DONE]\n\n"
         return
 
-    # Only a fully finished answer is remembered and audited.
+    # Only a fully finished answer is remembered, audited and kept for next time.
     state["final_answer"] = answer
-    session_manager.add_turn(req.session_id, req.question, answer)
-    _save_chat(req, state)
-    _save_audit(req, state)
+    _remember(req, state)
+    answer_cache.put(cache_key, state)
+
+
+CACHED_PIECE = 24          # characters per token event when a saved answer is replayed
+
+
+def _stream_cached(req: QueryRequest, entry: dict):
+    """A saved answer, sent with the same events as a live one (in well under a second)."""
+    result = _cached_result(entry)
+    answer = result["final_answer"]
+    yield _sse({"type": "status", "stage": "searching"})
+    yield _sse({"type": "status", "stage": "reasoning"})
+    for i in range(0, len(answer), CACHED_PIECE):
+        yield _sse({"type": "token", "content": answer[i:i + CACHED_PIECE]})
+    yield _sse({"type": "status", "stage": "sources"})
+    yield _sse({
+        "type":                "metadata",
+        "citations":           result["citations"],
+        "confidence":          result["confidence"],
+        "confidence_detail":   result["confidence_detail"],
+        "follow_up_questions": result["follow_up_questions"],
+        "cached":              True,
+        "cached_at":           entry.get("saved_at"),
+    })
+    yield "data: [DONE]\n\n"
+    _remember(req, result, from_cache=True)
+
+
+# ── Saved answers ───────────────────────────────────────────────────────────
+
+def _cache_lookup(req: QueryRequest, history: list) -> tuple:
+    """(key to keep the answer under or "", saved answer or None). Never raises."""
+    try:
+        if not answer_cache.can_use(req.question, history):
+            return "", None
+        content_print = answer_cache.fingerprint(req.project_id, [d for d in (req.doc_ids or []) if d])
+        if not content_print:
+            return "", None
+        cache_key = answer_cache.key(req.project_id, req.question, req.doc_ids, content_print, req.top_k)
+        return cache_key, (None if req.fresh else answer_cache.get(cache_key))
+    except Exception as e:
+        logger.warning(f"[answer cache] skipped: {e}")
+        return "", None
+
+
+def _cached_result(entry: dict) -> dict:
+    return {
+        "final_answer":        entry.get("answer", ""),
+        "citations":           entry.get("citations") or [],
+        "confidence":          entry.get("confidence") or 0.0,
+        "confidence_detail":   entry.get("confidence_detail") or {},
+        "follow_up_questions": entry.get("follow_up_questions") or [],
+        "scope_names":         entry.get("scope_names") or [],
+    }
+
+
+def _remember(req: QueryRequest, result: dict, from_cache: bool = False):
+    """Session memory (for follow-ups), the saved chat, then the audit log."""
+    session_manager.add_turn(req.session_id, req.question, result.get("final_answer", ""))
+    _save_chat(req, result, from_cache)
+    _save_audit(req, result, from_cache)
 
 
 # ── Error helpers ───────────────────────────────────────────────────────────
@@ -194,7 +264,7 @@ def _error_message(e: Exception) -> str:
 
 # ── Chat history ────────────────────────────────────────────────────────────
 
-def _save_chat(req: QueryRequest, result: dict):
+def _save_chat(req: QueryRequest, result: dict, from_cache: bool = False):
     """Keep the finished turn in the permanent chat history (shown under "Past chats")."""
     try:
         chat_store.save_turn(
@@ -207,6 +277,7 @@ def _save_chat(req: QueryRequest, result: dict):
                 "confidence":          result.get("confidence", 0.0),
                 "confidence_detail":   result.get("confidence_detail", {}),
                 "follow_up_questions": result.get("follow_up_questions", []),
+                **({"cached": True} if from_cache else {}),
             },
             scope      = result.get("scope_names") or [],
         )
@@ -216,7 +287,7 @@ def _save_chat(req: QueryRequest, result: dict):
 
 # ── Audit log ───────────────────────────────────────────────────────────────
 
-def _save_audit(req: QueryRequest, result: dict):
+def _save_audit(req: QueryRequest, result: dict, from_cache: bool = False):
     """Write every question + answer to the audit_logs table."""
     db = SessionLocal()
     try:
@@ -233,7 +304,7 @@ def _save_audit(req: QueryRequest, result: dict):
                 answer        = result.get("final_answer", ""),
                 chunks_used   = chunk_ids,
                 confidence    = result.get("confidence", 0.0),
-                model_version = settings.GROQ_MODEL,
+                model_version = "saved answer" if from_cache else settings.GROQ_MODEL,
             )
         )
         db.commit()

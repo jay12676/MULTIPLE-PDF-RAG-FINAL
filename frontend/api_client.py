@@ -238,14 +238,17 @@ class APIClient:
 
     # ── Query ───────────────────────────────────────────────────────────
 
-    def query_stream(self, question: str, project_id: str, session_id: str, doc_ids=None):
-        """Returns a streaming response object. `doc_ids` limits the search to those documents."""
+    def query_stream(self, question: str, project_id: str, session_id: str, doc_ids=None, fresh=False):
+        """Returns a streaming response object. `doc_ids` limits the search to those documents;
+        `fresh` answers anew even if the same question was answered before."""
         body = {
             "question":   question,
             "project_id": project_id,
             "session_id": session_id,
             "stream":     True,
         }
+        if fresh:
+            body["fresh"] = True
         if doc_ids:
             body["doc_ids"] = list(doc_ids)
         return requests.post(

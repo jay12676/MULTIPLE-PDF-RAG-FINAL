@@ -1003,6 +1003,21 @@ with tab_chat:
                         if _note:
                             st.caption(f"{_note}. Confidence = how well your PDFs back this answer.")
 
+                    # ── Saved answer: the same question was answered before ───
+                    if meta.get("cached"):
+                        _c_note, _c_btn = st.columns([4, 1])
+                        with _c_note:
+                            st.caption("⚡ Instant answer: this question was answered before from the same "
+                                       "documents, so the saved answer was used (no AI request).")
+                        with _c_btn:
+                            if idx == len(st.session_state["messages"]) - 1 and st.button(
+                                    "↻ Fresh answer", key=f"fresh_{idx}",
+                                    help="Ask the AI again instead of using the saved answer. "
+                                         "The new answer replaces the saved one."):
+                                st.session_state["pending_input"] = _asked
+                                st.session_state["pending_fresh"] = True
+                                st.rerun()
+
                     # ── Citations — CLICK TO EXPAND (like a box) ──────────────
                     if citations:
                         with st.expander(
@@ -1112,6 +1127,8 @@ with tab_chat:
     # ════════════════════════════════════════════════════════════════════════
     user_input = st.chat_input("Ask anything about your documents…")
     question   = user_input or prefill
+    # "↻ Fresh answer" re-asks the question without the saved answer
+    fresh      = bool(st.session_state.pop("pending_fresh", False)) and not user_input
 
     # ── Handle new question: save + fetch answer + rerun ─────────────────────
     if question:
@@ -1163,6 +1180,7 @@ with tab_chat:
                 st.session_state["project_id"],
                 st.session_state["session_id"],
                 doc_ids=_chat_doc_ids,
+                fresh=fresh,
             )
             last_paint = 0.0
             for event in api.iter_stream(response):

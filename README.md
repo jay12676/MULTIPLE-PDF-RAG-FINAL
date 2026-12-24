@@ -1061,6 +1061,26 @@ interleaved share of the pages. Table detection is skipped on pages that have no
 Measured on a 7.8 MB, 487-page book: parsing went from roughly 345-470 s to 107 s, and a
 full upload from about 458 s to 147 s.
 
+**Instant answers for repeated questions.** When the same question is asked again about the
+same documents, the saved answer comes back in about a third of a second, with no search and no
+AI request, so it does not use the daily limit (`app/memory/answer_cache.py`, kept in Redis for
+`ANSWER_CACHE_DAYS`, 7). Measured: *"What does the chart on page 5 show?"* took 5.0 s the first
+time and 0.3 s the second, with the same answer and sources. To stay correct, a saved answer is
+used only when:
+
+| Rule | Why |
+|---|---|
+| The question stands on its own (`needs_context` is false) | "Why?" or "explain that more simply" means something different in every conversation |
+| The same PDFs are ticked in "Use these PDFs" | A different selection has different evidence |
+| The documents have not changed | The key holds a fingerprint of every stored passage of those documents, so an upload, a delete or charts read again give a new key |
+| It was a good answer | Sources, at least 50% confidence and the answer check did not find it unsupported; errors and "not in your documents" answers are never kept |
+
+The question may be written differently ("What is on page 1?" and "what is on page 1" are the
+same). A saved answer still goes into the chat history and the follow-up memory, and the audit
+log records it as "saved answer". Under it the chat shows *"⚡ Instant answer…"* and a **↻ Fresh
+answer** button that asks the AI again and keeps the new answer instead. `ANSWER_CACHE=false`
+turns it off; if Redis cannot be reached the question is simply answered normally.
+
 ---
 
 ## Accuracy Safeguards
@@ -1221,7 +1241,8 @@ DocuMind/
 │   │
 │   ├── memory/
 │   │   ├── session_manager.py        # Redis conversation history (an atomic list, no lost turns)
-│   │   └── chat_store.py             # permanent chat history in SQLite ("Past chats")
+│   │   ├── chat_store.py             # permanent chat history in SQLite ("Past chats")
+│   │   └── answer_cache.py           # instant answers for repeated questions (Redis)
 │   │
 │   └── workers/
 │       ├── celery_app.py             # + the timetable of the automatic quality checks
@@ -1232,6 +1253,7 @@ DocuMind/
 │   ├── test_scoped_features.py       # 8 tests: "Use these PDFs" in contradictions, gaps, questions, insights, timeline, brief
 │   ├── test_projects.py              # 2 tests: the project list (counts, newest first)
 │   ├── test_chat_history.py          # 12 tests: saving, reopening, continuing and deleting chats
+│   ├── test_answer_cache.py          # 19 tests: instant answers only for the same standalone question, PDFs and documents; good answers only; "Fresh answer"
 │   ├── test_answer_check.py          # 28 tests: confidence = how well the PDFs back the answer
 │   ├── test_doc_scope.py             # 29 tests: ask-about-chosen-documents, questions about a page, duplicate uploads
 │   ├── test_scope_frontend.py        # 17 tests: duplicate notice, picker labels, confidence line, not-found warning, chat and project labels, citation style, name rule, requests
@@ -1601,6 +1623,7 @@ docker compose exec -T backend python -W ignore - < tests/test_llm_backup.py
 docker compose exec -T backend python -W ignore - < tests/test_section_headings.py
 docker compose exec -T backend python -W ignore - < tests/test_page_numbers.py
 docker compose exec -T backend python -W ignore - < tests/test_convert.py
+docker compose exec -T backend python -W ignore - < tests/test_answer_cache.py
 ```
 
 The page-view (18), tables & figures (30), quality-check (18) and RAGAS (18) tests build their own small
