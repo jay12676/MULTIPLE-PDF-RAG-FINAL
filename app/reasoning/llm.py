@@ -17,6 +17,11 @@ If the backup fails too, the MAIN model's error is raised, so the messages the u
 
 GROQ_BACKUP_MODEL= (empty) turns the backup off.
 
+Behind both GROQ models sits a last resort at ANOTHER provider (OTHER_PROVIDER_URL / _KEY /
+_MODEL, any OpenAI-compatible service), so the app keeps answering even when GROQ itself is
+down. It is off until OTHER_PROVIDER_KEY is set. The order is: main -> GROQ backup -> other
+provider, each step taken by the same rules.
+
 A switch is remembered in this process and in Redis (BACKUP_SWITCH_KEY), so a switch made by the
 worker (contradiction scan, gaps, source guides) is also shown by the API's GET /ai/status.
 """
@@ -39,7 +44,7 @@ BACKUP_NOTICE_SECONDS = 20 * 60     # the UI says "backup in use" this long afte
 BACKUP_SWITCH_KEY = "llm:backup_switch"  # {"at": unix time, "reason": ...}, shared by API and worker
 
 _state_lock = threading.Lock()
-_last_switch = {"at": 0.0, "reason": ""}
+_last_switch = {"at": 0.0, "reason": "", "model": ""}
 
 
 def _redis():
@@ -47,9 +52,9 @@ def _redis():
     return redis.Redis.from_url(settings.REDIS_URL, socket_timeout=2, socket_connect_timeout=2)
 
 
-def _share_switch(at: float, reason: str) -> None:
+def _share_switch(at: float, reason: str, model: str = "") -> None:
     try:
-        _redis().set(BACKUP_SWITCH_KEY, json.dumps({"at": at, "reason": reason}),
+        _redis().set(BACKUP_SWITCH_KEY, json.dumps({"at": at, "reason": reason, "model": model}),
                      ex=BACKUP_NOTICE_SECONDS)
     except Exception as e:                       # a notice only: never break the answer
         logger.warning(f"[llm] could not share the backup switch: {e}")
@@ -59,9 +64,10 @@ def _shared_switch() -> dict:
     try:
         raw = _redis().get(BACKUP_SWITCH_KEY)
         data = json.loads(raw) if raw else {}
-        return {"at": float(data.get("at") or 0.0), "reason": str(data.get("reason") or "")}
+        return {"at": float(data.get("at") or 0.0), "reason": str(data.get("reason") or ""),
+                "model": str(data.get("model") or "")}
     except Exception:
-        return {"at": 0.0, "reason": ""}
+        return {"at": 0.0, "reason": "", "model": ""}
 
 
 def _reason(err: Exception) -> Optional[str]:
@@ -79,25 +85,40 @@ def _reason(err: Exception) -> Optional[str]:
 def _note_switch(reason: str, model: str) -> None:
     now = time.time()
     with _state_lock:
-        first = now - _last_switch["at"] > BACKUP_NOTICE_SECONDS
-        _last_switch.update(at=now, reason=reason)
-    _share_switch(now, reason)
+        first = (now - _last_switch["at"] > BACKUP_NOTICE_SECONDS
+                 or model != _last_switch.get("model"))          # e.g. now the other provider
+        _last_switch.update(at=now, reason=reason, model=model)
+    _share_switch(now, reason, model)
     if first:
-        logger.warning(f"[llm] main model {settings.GROQ_MODEL} unavailable ({reason}); "
-                       f"using the backup model {model}")
+        logger.warning(f"[llm] switching to {model}: the model before it is unavailable ({reason}); "
+                       f"main model: {settings.GROQ_MODEL}")
 
 
 def backup_status() -> dict:
     """For the UI: is the backup model answering right now (switched in the last 20 minutes,
     in this process or in another one, e.g. the worker)?"""
     with _state_lock:
-        at, reason = _last_switch["at"], _last_switch["reason"]
+        at, reason, model = _last_switch["at"], _last_switch["reason"], _last_switch.get("model", "")
     shared = _shared_switch()
     if shared["at"] > at:
-        at, reason = shared["at"], shared["reason"]
-    active = bool(settings.GROQ_BACKUP_MODEL) and at > 0 and time.time() - at < BACKUP_NOTICE_SECONDS
+        at, reason, model = shared["at"], shared["reason"], shared["model"]
+    any_backup = bool(settings.GROQ_BACKUP_MODEL) or other_provider_on()
+    active = any_backup and at > 0 and time.time() - at < BACKUP_NOTICE_SECONDS
+    other = active and other_provider_on() and model == other_provider_label()
     return {"main_model": settings.GROQ_MODEL, "backup_model": settings.GROQ_BACKUP_MODEL or None,
-            "backup_active": active, "reason": reason if active else ""}
+            "other_provider": other_provider_label() if other_provider_on() else None,
+            "backup_active": active, "reason": reason if active else "",
+            "answering_model": model if active else "", "other_provider_active": other}
+
+
+def other_provider_on() -> bool:
+    return bool((settings.OTHER_PROVIDER_KEY or "").strip() and (settings.OTHER_PROVIDER_MODEL or "").strip())
+
+
+def other_provider_label() -> str:
+    """e.g. "gpt-oss-120b at api.cerebras.ai" (shown in the sidebar and the logs)."""
+    host = (settings.OTHER_PROVIDER_URL or "").split("//")[-1].split("/")[0]
+    return f"{settings.OTHER_PROVIDER_MODEL} at {host}" if host else settings.OTHER_PROVIDER_MODEL
 
 
 class ModelWithBackup:
@@ -159,9 +180,20 @@ def make_llm(temperature: float = 0, max_tokens: Optional[int] = None,
         opts["max_tokens"] = max_tokens
     if max_retries is not None:
         opts["max_retries"] = max_retries
-    main = ChatGroq(model=settings.GROQ_MODEL, api_key=settings.GROQ_API_KEY, **opts)
+    # The chain, last resort first: each model gets the next one behind it.
+    chain, chain_name = None, ""
+    if other_provider_on():
+        from langchain_openai import ChatOpenAI
+        chain = ChatOpenAI(model=settings.OTHER_PROVIDER_MODEL, api_key=settings.OTHER_PROVIDER_KEY,
+                           base_url=settings.OTHER_PROVIDER_URL or None, **opts)
+        chain_name = other_provider_label()
     backup_model = (settings.GROQ_BACKUP_MODEL or "").strip()
-    if not backup_model or backup_model == settings.GROQ_MODEL:
+    if backup_model and backup_model != settings.GROQ_MODEL:
+        backup = ChatGroq(model=backup_model, api_key=settings.GROQ_API_KEY, **opts)
+        chain = (ModelWithBackup(backup, chain, chain_name, on_busy=on_busy)
+                 if chain is not None else backup)
+        chain_name = backup_model
+    main = ChatGroq(model=settings.GROQ_MODEL, api_key=settings.GROQ_API_KEY, **opts)
+    if chain is None:
         return main
-    backup = ChatGroq(model=backup_model, api_key=settings.GROQ_API_KEY, **opts)
-    return ModelWithBackup(main, backup, backup_model, on_busy=on_busy)
+    return ModelWithBackup(main, chain, chain_name, on_busy=on_busy)

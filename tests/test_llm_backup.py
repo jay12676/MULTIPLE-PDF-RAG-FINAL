@@ -133,7 +133,8 @@ class StreamTests(_Reset):
 
 class FactoryTests(unittest.TestCase):
     def test_backup_is_used_when_set(self):
-        with mock.patch.object(llm.settings, "GROQ_BACKUP_MODEL", "openai/gpt-oss-20b"):
+        with mock.patch.object(llm.settings, "GROQ_BACKUP_MODEL", "openai/gpt-oss-20b"), \
+             mock.patch.object(llm.settings, "OTHER_PROVIDER_KEY", ""):
             m = make_llm(temperature=0.3, max_tokens=100)
         self.assertIsInstance(m, ModelWithBackup)
         self.assertEqual(m.backup.model_name, "openai/gpt-oss-20b")
@@ -143,8 +144,31 @@ class FactoryTests(unittest.TestCase):
 
     def test_no_backup_when_empty_or_same(self):
         for value in ("", llm.settings.GROQ_MODEL):
-            with self.subTest(value=value), mock.patch.object(llm.settings, "GROQ_BACKUP_MODEL", value):
+            with self.subTest(value=value), mock.patch.object(llm.settings, "GROQ_BACKUP_MODEL", value), \
+                    mock.patch.object(llm.settings, "OTHER_PROVIDER_KEY", ""):
                 self.assertNotIsInstance(make_llm(), ModelWithBackup)
+
+    def test_other_provider_sits_behind_both_groq_models(self):
+        with mock.patch.object(llm.settings, "GROQ_BACKUP_MODEL", "openai/gpt-oss-20b"), \
+             mock.patch.object(llm.settings, "OTHER_PROVIDER_KEY", "test-key"), \
+             mock.patch.object(llm.settings, "OTHER_PROVIDER_URL", "https://api.example.ai/v1"), \
+             mock.patch.object(llm.settings, "OTHER_PROVIDER_MODEL", "big-model"):
+            m = make_llm(temperature=0.2, max_tokens=50)
+        self.assertEqual(m.backup_model, "openai/gpt-oss-20b")              # main -> GROQ backup
+        self.assertIsInstance(m.backup, ModelWithBackup)
+        self.assertEqual(m.backup.main.model_name, "openai/gpt-oss-20b")
+        other = m.backup.backup                                              # -> other provider
+        self.assertEqual(type(other).__name__, "ChatOpenAI")
+        self.assertEqual(other.model_name, "big-model")
+        self.assertEqual(str(other.openai_api_base), "https://api.example.ai/v1")
+        self.assertEqual((other.temperature, other.max_tokens), (0.2, 50))
+        self.assertEqual(m.backup.backup_model, "big-model at api.example.ai")
+
+    def test_other_provider_alone(self):
+        with mock.patch.object(llm.settings, "GROQ_BACKUP_MODEL", ""), \
+             mock.patch.object(llm.settings, "OTHER_PROVIDER_KEY", "test-key"):
+            m = make_llm()
+        self.assertEqual(type(m.backup).__name__, "ChatOpenAI")
 
     def test_every_feature_uses_it(self):
         from app.api.routes import brief
@@ -192,6 +216,53 @@ class SharedNoticeTests(_Reset):
             model, _, _ = _pair(DAILY)
             self.assertEqual(model.invoke("q"), "backup answer")
             self.assertEqual(backup_status()["reason"], "daily limit")
+
+
+class OtherProviderTests(_Reset):
+    """GROQ down or out of requests on both models: the other provider answers."""
+
+    def _chain(self, main_error, backup_error, other_error=None):
+        other = _Model("other answer", other_error)
+        inner = ModelWithBackup(_Model("groq backup answer", backup_error), other, "big-model at api.example.ai")
+        return ModelWithBackup(_Model("main answer", main_error), inner, "openai/gpt-oss-20b"), other
+
+    def test_groq_down_completely(self):
+        model, other = self._chain(DOWN, DOWN)
+        with mock.patch.object(llm.settings, "OTHER_PROVIDER_KEY", "k"), \
+             mock.patch.object(llm.settings, "OTHER_PROVIDER_URL", "https://api.example.ai/v1"), \
+             mock.patch.object(llm.settings, "OTHER_PROVIDER_MODEL", "big-model"):
+            self.assertEqual(model.invoke("q"), "other answer")
+            self.assertEqual(list(self._chain(DOWN, DOWN)[0].stream("q")), ["other", "answer"])
+            status = backup_status()
+        self.assertTrue(status["other_provider_active"])
+        self.assertEqual(status["answering_model"], "big-model at api.example.ai")
+
+    def test_both_groq_models_out_of_requests(self):
+        model, _ = self._chain(DAILY, DAILY)
+        self.assertEqual(model.invoke("q"), "other answer")
+
+    def test_groq_backup_answers_first(self):
+        model, other = self._chain(DAILY, None)
+        self.assertEqual(model.invoke("q"), "groq backup answer")
+        self.assertEqual(other.calls, 0)
+        self.assertFalse(backup_status()["other_provider_active"])
+
+    def test_everything_fails_raises_the_main_error(self):
+        model, _ = self._chain(DAILY, DOWN, other_error=RuntimeError("401 other provider refused"))
+        with self.assertRaises(RuntimeError) as cm:
+            model.invoke("q")
+        self.assertIs(cm.exception, DAILY)               # the user still reads "daily limit used up"
+
+    def test_refused_groq_key_does_not_switch(self):
+        model, other = self._chain(BAD_KEY, None)
+        with self.assertRaises(RuntimeError):
+            model.invoke("q")
+        self.assertEqual(other.calls, 0)
+
+    def test_off_without_a_key(self):
+        with mock.patch.object(llm.settings, "OTHER_PROVIDER_KEY", ""):
+            self.assertFalse(llm.other_provider_on())
+            self.assertIsNone(backup_status()["other_provider"])
 
 
 class FeatureTests(_Reset):

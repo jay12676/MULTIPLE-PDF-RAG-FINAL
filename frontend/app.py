@@ -524,8 +524,12 @@ with st.sidebar:
                     "busy": "is busy",
                     "unreachable": "cannot be reached",
                     "model not found": "is no longer available"}.get(_ai.get("reason"), "is unavailable")
-            st.caption(f"⚠️ Using the backup AI model: the main one {_why}. "
-                       "Answers still work, but may be a little less detailed.")
+            if _ai.get("other_provider_active"):
+                st.caption(f"⚠️ GROQ's AI models cannot answer right now, so another AI provider "
+                           f"answers: {_ai.get('answering_model')}. Answers still work.")
+            else:
+                st.caption(f"⚠️ Using the backup AI model: the main one {_why}. "
+                           "Answers still work, but may be a little less detailed.")
 
     st.markdown('<hr class="custom-divider">', unsafe_allow_html=True)
 

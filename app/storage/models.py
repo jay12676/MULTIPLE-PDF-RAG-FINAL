@@ -39,6 +39,9 @@ class Document(Base):
     # Chunks know the heading they fall under (search reads it)? NULL = indexed before
     # this; upgraded once in the background by add_section_headings, then "done".
     headings     = Column(String)
+    # Printed page / slide numbers, JSON {"pdf page": printed number} (app/ingestion/page_numbers):
+    # "slide 10" finds the slide that says 10. NULL = not looked yet (filled in the background).
+    page_numbers = Column(Text)
 
     # queued | processing | indexed | failed
     status      = Column(String, default="queued")

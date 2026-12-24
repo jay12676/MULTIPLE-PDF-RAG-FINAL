@@ -8,6 +8,12 @@ class Settings(BaseSettings):
     # Backup: answers when the main model is out of daily requests, busy or down. GROQ counts
     # limits per model, so it has its own allowance. Empty = no backup.
     GROQ_BACKUP_MODEL: str = "openai/gpt-oss-20b"
+    # Last resort at ANOTHER provider, for when GROQ itself is down or both GROQ models are out
+    # of requests. Any OpenAI-compatible service works (Cerebras, OpenRouter, Together, ...).
+    # Empty key = off.
+    OTHER_PROVIDER_URL: str = "https://api.cerebras.ai/v1"
+    OTHER_PROVIDER_KEY: str = ""
+    OTHER_PROVIDER_MODEL: str = "gpt-oss-120b"
 
     # Redis & Database
     REDIS_URL: str = "redis://localhost:6379"

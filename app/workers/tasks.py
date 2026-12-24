@@ -180,6 +180,9 @@ def ingest_pdf(self, doc_id: str, pdf_path: str, project_id: str):
         #      so this runs after indexing; the text is already searchable meanwhile)
         read_visuals_task.apply_async(args=[doc_id], countdown=2)
 
+        # 8a3. Printed page / slide numbers ("slide 10" is not PDF page 10): local, no AI
+        find_page_numbers.apply_async(args=[doc_id], countdown=2)
+
         # 8b. Knowledge gaps (moderate — ~15–30s)
         run_gaps_task.apply_async(
             args=[project_id],
@@ -735,18 +738,51 @@ def add_section_headings(self, doc_id: str) -> dict:
 
 @celery_app.task(name="upgrade_old_documents", ignore_result=True)
 def upgrade_old_documents() -> int:
-    """Queue the heading upgrade for every indexed document that has not had it."""
+    """Queue the one-time upgrades (headings, printed page numbers) for older documents."""
+    # The worker can start before the backend has added new columns to the database (each
+    # start brings the tables up to date, and doing it twice is harmless), so do it here too.
+    from app.storage.db import create_tables
+    create_tables()
     db = SessionLocal()
     try:
+        indexed = models.Document.status == "indexed"
         ids = [d for (d,) in db.query(models.Document.doc_id)
-               .filter(models.Document.status == "indexed", models.Document.headings.is_(None))]
+               .filter(indexed, models.Document.headings.is_(None))]
+        unnumbered = [d for (d,) in db.query(models.Document.doc_id)
+                      .filter(indexed, models.Document.page_numbers.is_(None))]
     finally:
         db.close()
     for doc_id in ids:
         add_section_headings.delay(doc_id)
+    for doc_id in unnumbered:
+        find_page_numbers.delay(doc_id)
     if ids:
         logger.info(f"[headings] upgrading {len(ids)} older document(s)")
-    return len(ids)
+    if unnumbered:
+        logger.info(f"[page numbers] reading the printed page numbers of {len(unnumbered)} document(s)")
+    return len(ids) + len(unnumbered)
+
+
+@celery_app.task(name="find_page_numbers", ignore_result=True)
+def find_page_numbers(doc_id: str) -> None:
+    """Store the document's printed page / slide numbers (local work, no AI requests)."""
+    from app.ingestion.page_numbers import printed_numbers, to_json
+    db = SessionLocal()
+    try:
+        doc = db.query(models.Document).filter_by(doc_id=doc_id).first()
+        if doc is None or not doc.file_path or not os.path.exists(doc.file_path):
+            return
+        try:
+            numbers = printed_numbers(doc.file_path)
+        except Exception as e:                   # an odd PDF: just no printed numbers
+            logger.warning(f"[page numbers] {doc.filename}: {e}")
+            numbers = {}
+        doc.page_numbers = to_json(numbers)
+        db.commit()
+        logger.info(f"[page numbers] {doc.filename}: {len(numbers)} of {doc.page_count or '?'} "
+                    f"pages show a printed number")
+    finally:
+        db.close()
 
 
 from celery.signals import worker_ready

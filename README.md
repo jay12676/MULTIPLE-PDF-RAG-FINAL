@@ -438,6 +438,19 @@ ticked in "Use these PDFs". More than 5 pages ("pages 1-300") is not treated as 
 Checked on the LPCMCI slides: *"What does the chart on page 5 show?"* now describes the slide's
 globe-and-three-time-series diagram, citing page 5 twice, with 85% confidence.
 
+**Printed numbers, not just PDF positions.** The number printed on a page is often not its place
+in the PDF: Pearl's book page 1 is PDF page 23, and LPCMCI's slide 10 is PDF pages 21-24 (title
+and section slides have no number, and an animation repeats a slide over several pages). Each
+document's printed numbers are worked out once in the background, with no AI
+(`app/ingestion/page_numbers.py`): from the PDF's own page labels when it has them (books), else
+from a number standing alone in the top or bottom margin (slides), kept only when enough pages
+have one and they mostly go up. Older uploads get it when the worker starts (7 PDFs in a few
+seconds: Pearl 464 of 487 pages, LPCMCI 28 of 35, the decks 9 of 10). "Slide 10" then means the
+slide that says 10; "page 20" tries both the printed page 20 and PDF page 20. The evidence the AI
+reads says *"Page 21 (printed number 10)"*, so it can answer in your numbers. Checked live:
+*"Explain slide 10"* on LPCMCI cited PDF pages 21-24, the four builds of slide 10, at 80%
+confidence.
+
 Slides, and many PDFs, never write "Figure 3" (LPCMCI has no figure numbers at all), so
 *"What does figure 3 say?"* cannot be answered. The "not in your PDFs" warning then says so and
 suggests asking about the page instead.
@@ -1100,6 +1113,7 @@ DocuMind/
 │   │   ├── pdf_parser.py             # PyMuPDF + OCR, one file handle per thread
 │   │   ├── chunker.py                # levels 1-3 (level 4 implemented, not run) + table/figure chunks
 │   │   ├── visuals.py                # tables -> Markdown, figures -> image-model description / OCR
+│   │   ├── page_numbers.py           # printed page / slide numbers ("slide 10" is not PDF page 10)
 │   │   └── embedder.py               # fastembed / ONNX batch embedding
 │   │
 │   ├── storage/
@@ -1171,7 +1185,8 @@ DocuMind/
 │   ├── test_evaluation.py            # 18 tests: scoring, creating questions, runs, limits, endpoints
 │   ├── test_quality_frontend.py      # 10 tests: page-view captions, badges, the report table, requests
 │   ├── test_ragas_eval.py            # 18 tests: RAGAS scores, picking questions, alerts (complete runs only), cleaned answers, timetable, endpoints
-│   ├── test_llm_backup.py            # 20 tests: when the backup model answers, and when it must not
+│   ├── test_llm_backup.py            # 28 tests: when the backup model answers, and when it must not; the other provider behind both GROQ models
+│   ├── test_page_numbers.py          # 13 tests: printed page / slide numbers (labels, margins), "slide 10" finds it, upgrade of older uploads
 │   ├── test_section_headings.py      # 10 tests: what is a heading, carried to the next page, upgrade of older uploads, search finds a continued list
 │   ├── test_ai_errors.py             # 16 tests: clear messages when the AI's limit is used up, saved results kept
 │   └── test_ai_error_client.py       # 6 tests: the UI keeps and shows why an AI feature failed
@@ -1298,6 +1313,10 @@ GROQ_API_KEY=your_groq_api_key_here
 GROQ_MODEL=openai/gpt-oss-120b
 # Backup model: answers when the main one is out of daily requests, busy or down (empty = none)
 GROQ_BACKUP_MODEL=openai/gpt-oss-20b
+# Optional last resort at another AI provider (OpenAI-compatible; empty key = off)
+OTHER_PROVIDER_URL=https://api.cerebras.ai/v1
+OTHER_PROVIDER_KEY=
+OTHER_PROVIDER_MODEL=gpt-oss-120b
 REDIS_URL=redis://localhost:6379
 DATABASE_URL=sqlite:///./data/db/documind.db
 EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
@@ -1336,6 +1355,16 @@ AUTO_QUALITY_CHECKS=true
 > contradiction scan waits out per-minute limits itself, so only a daily limit or an outage
 > switches it. Checked live: with the main model set to a name that does not exist, the
 > backup answered.
+>
+> **A backup at another provider, for when GROQ itself is down.** Behind both GROQ models sits
+> a last resort at a different company (`OTHER_PROVIDER_URL`, `OTHER_PROVIDER_KEY`,
+> `OTHER_PROVIDER_MODEL`): any OpenAI-compatible service (Cerebras, OpenRouter, Together, ...).
+> The order is main → GROQ backup → other provider, each step by the same rules; if all three
+> fail, the main model's error is shown. It is **off until you set `OTHER_PROVIDER_KEY`** (make a
+> free key at the provider, put it in `.env`, then `docker compose up -d --force-recreate backend
+> worker`). The sidebar then says *"GROQ's AI models cannot answer right now, so another AI
+> provider answers: ..."*. Checked live by pointing it at GROQ's own OpenAI-compatible address with
+> both GROQ models set to names that do not exist: the third model answered, plain and streamed.
 
 #### Step 4 — Create Data Directories
 ```bash
@@ -1458,7 +1487,7 @@ The sidebar should show **● API Online** (green) — if it shows **● API Off
 | Port 8000 already in use | `uvicorn app.main:app --reload --port 8001` and update `BACKEND_URL` in `.env` |
 | SQLite database error | Run `mkdir -p data/db` to create the directory |
 | Answers, gaps or summaries fail with `404 model_not_found` | The `GROQ_MODEL` in `.env` was retired. Pick a current one (see the note under Step 3) and restart the backend and worker |
-| Everything that uses the model fails with `429 rate_limit_exceeded` ("requests per day") | The GROQ daily request caps of both the main and the backup model are used up. They refill gradually (about one request per 14 minutes at 100 a day), so wait, or use a higher tier or other models in `GROQ_MODEL` / `GROQ_BACKUP_MODEL` |
+| Everything that uses the model fails with `429 rate_limit_exceeded` ("requests per day") | The GROQ daily request caps of both the main and the backup model are used up. They refill gradually (about one request per 14 minutes at 100 a day), so wait, use a higher tier or other models in `GROQ_MODEL` / `GROQ_BACKUP_MODEL`, or set `OTHER_PROVIDER_KEY` so another provider answers |
 | The backend takes 2-3 minutes to start after a rebuild and Docker calls it `unhealthy` | The search models were downloaded again. `FASTEMBED_CACHE_PATH=/root/.cache/fastembed` (set in `docker-compose.yml`) keeps them in the `model_cache` volume; the first start after this change still downloads them once |
 | A large PDF takes minutes to index | A 487-page book takes about 2.5 minutes. Check progress with `docker compose logs worker`. Do not click Upload again: that queues a duplicate |
 | Red icon on a file in the uploader | The page was open from before a restart. Hard-refresh (Ctrl+Shift+R) and add the file again |
@@ -1504,6 +1533,7 @@ docker compose exec -T backend python -W ignore - < tests/test_ai_errors.py
 docker compose exec -T backend python -W ignore - < tests/test_ragas_eval.py
 docker compose exec -T backend python -W ignore - < tests/test_llm_backup.py
 docker compose exec -T backend python -W ignore - < tests/test_section_headings.py
+docker compose exec -T backend python -W ignore - < tests/test_page_numbers.py
 ```
 
 The page-view (18), tables & figures (30), quality-check (18) and RAGAS (18) tests build their own small

@@ -32,7 +32,8 @@ def get_db():
 # database made by an older version needs these added by hand (existing rows get NULL).
 _ADDED_COLUMNS = {
     "documents": [("content_hash", "VARCHAR"), ("visuals", "VARCHAR"), ("headings", "VARCHAR"),
-                  ("visuals_started", "DATETIME")],
+                  ("visuals_started", "DATETIME"),
+                  ("page_numbers", "TEXT")],
     "chunks":    [("bbox", "VARCHAR")],
 }
 _ADDED_INDEXES = [

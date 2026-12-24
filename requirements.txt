@@ -2,6 +2,7 @@
 groq
 langchain
 langchain-groq
+langchain-openai   # the backup at another provider (OpenAI-compatible)
 langchain-community
 langgraph
 

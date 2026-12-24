@@ -23,6 +23,10 @@ MAX_ASKED_PAGES = 5      # "pages 1-300" is not a page question
 PAGE_SLOTS      = 4      # of the 6 evidence slots, at most this many go to the named pages
 
 
+def asks_for_slide(question: str) -> bool:
+    return bool(re.search(r"\bslides?\s*\d", question or "", re.IGNORECASE))
+
+
 def pages_in_question(question: str) -> List[int]:
     """The page (or slide) numbers a question names, in order; [] when it names none."""
     pages: List[int] = []
@@ -40,16 +44,35 @@ def pages_in_question(question: str) -> List[int]:
     return pages if len(pages) <= MAX_ASKED_PAGES else []
 
 
-def _page_chunks(project_id: str, pages: List[int], allowed: Optional[Set[str]]) -> List[RetrievedChunk]:
+def target_pages(pages: List[int], stored_numbers: Optional[str], slide: bool = False) -> Set[int]:
+    """
+    The PDF pages a question about these page numbers means, in one document: the PDF pages
+    with that printed number (Pearl's "page 20" is PDF page 42; LPCMCI's "slide 10" is PDF
+    pages 21-24) and, unless it asks for a slide the document numbers itself, that PDF page too.
+    """
+    from app.ingestion.page_numbers import pdf_pages_for
+    printed = {p for n in pages for p in pdf_pages_for(stored_numbers, n)}
+    own = set() if (slide and printed) else set(pages)
+    return own | printed
+
+
+def _page_chunks(project_id: str, pages: List[int], allowed: Optional[Set[str]],
+                 slide: bool = False) -> List[RetrievedChunk]:
     """Every passage (text, table, figure) on the named pages, inside the chosen PDFs."""
     from app.storage.db import SessionLocal
     from app.storage import models
     db = SessionLocal()
     try:
-        ids = [cid for (cid,) in db.query(models.Chunk.chunk_id)
+        targets = {doc_id: target_pages(pages, stored, slide)
+                   for doc_id, stored in db.query(models.Document.doc_id, models.Document.page_numbers)
+                   .filter(models.Document.project_id == project_id).all()}
+        wanted = set().union(*targets.values()) if targets else set()
+        ids = [cid for cid, doc_id, page in db.query(models.Chunk.chunk_id, models.Chunk.doc_id,
+                                                      models.Chunk.page_number)
                .filter(models.Chunk.project_id == project_id,
-                       models.Chunk.page_number.in_(pages),
-                       models.Chunk.level == 3).all()]
+                       models.Chunk.page_number.in_(wanted),
+                       models.Chunk.level == 3).all()
+               if page in targets.get(doc_id, ())]
     finally:
         db.close()
     if allowed is not None:
@@ -146,7 +169,8 @@ def retriever_node(state: QAState) -> QAState:
     pages = pages_in_question(question)
     if pages:
         try:
-            on_page = _dedupe_by_text(_page_chunks(project_id, pages, allowed))
+            on_page = _dedupe_by_text(_page_chunks(project_id, pages, allowed,
+                                                   slide=asks_for_slide(question)))
             if on_page:
                 scores = dict(reranker.rerank(
                     question, [(c.chunk_id, search_text(c.text, c.section)) for c in on_page],

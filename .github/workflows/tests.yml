@@ -70,7 +70,7 @@ jobs:
           failed=""
           for t in index_reliability project_names projects scoped_features doc_scope chat_history \
                    session_memory streaming followup answer_check contradiction_reliability \
-                   page_view visuals evaluation ai_errors ragas_eval llm_backup section_headings; do
+                   page_view visuals evaluation ai_errors ragas_eval llm_backup section_headings page_numbers; do
             echo "::group::test_$t"
             python -W ignore "tests/test_$t.py" || failed="$failed $t"
             echo "::endgroup::"
