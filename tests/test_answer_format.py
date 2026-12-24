@@ -147,6 +147,51 @@ class AnswerFormatTests(unittest.TestCase):
                 self.assertEqual(out.count(f"<{tag}"), out.count(f"</{tag}>"), f"{path} {tag}")
 
 
+class DollarMathTests(unittest.TestCase):
+    """Math written as $X^{1}$ (the image model's style) shows like \\(X^{1}\\)."""
+
+    def test_dollar_math_renders_like_backslash_math(self):
+        self.assertEqual(format_answer(r"series $X^{1}$ here"), format_answer(r"series \(X^{1}\) here"))
+
+    def test_slide_answer_has_no_raw_dollars(self):
+        out = format_answer(r"Variables $X^{1}$, $X^{2}$ at times $t-2$, $t-1$, $t$ with $a_i \perp b$.")
+        vis = _visible(out)
+        self.assertNotIn("$", vis)
+        self.assertNotIn("\\", vis)
+        self.assertIn("X<sup>1</sup>", out)
+        self.assertIn("a<sub>i</sub>", out)
+        self.assertIn("t-2", vis)
+
+    def test_display_dollars(self):
+        out = format_answer("Result:\n$$ \\frac{a+b}{2} \\leq \\alpha $$\ndone")
+        self.assertNotIn("$", _visible(out))
+        self.assertIn("(a+b)/2 ≤ α", _visible(out))
+
+    def test_money_is_left_alone(self):
+        for text in ("It costs $5 and $10.", "Between $5-$10 per unit.", "A $1,000 fee or $2,500 total.",
+                     "Prices: $5, $10, $15.", "Pay $5 now, then $ 10 later.", "US$5 and US$10."):
+            self.assertEqual(_visible(format_answer(text)), text, text)
+
+    def test_words_between_dollars_are_not_math(self):
+        text = "The $ sign and the $ symbol."
+        self.assertEqual(_visible(format_answer(text)), text)
+        self.assertEqual(_visible(format_answer("I have $two dollars$ left")), "I have $two dollars$ left")
+
+    def test_underscores_inside_dollar_math_are_not_italics(self):
+        out = format_answer(r"Use $x_1 * y_1$ and *this* word.")
+        self.assertIn("x<sub>1</sub> * y<sub>1</sub>", out)
+        self.assertIn("<i>this</i>", out)
+
+    def test_dollar_math_cannot_inject_html(self):
+        out = format_answer("$<b onmouseover=alert(1)>x^2</b>$")
+        self.assertNotIn("<b onmouseover", out)
+
+    def test_odd_dollar_input_never_raises(self):
+        for odd in ("$", "$$", "$$$", "$x", "x$", "$$x", "$ $", "$^$", "$\\$"):
+            format_answer(odd)
+            trim_partial(odd)
+
+
 class PartialStreamTests(unittest.TestCase):
     """Text that is still being written must never flash raw symbols."""
 
@@ -167,6 +212,23 @@ class PartialStreamTests(unittest.TestCase):
 
     def test_trailing_backslash_is_cut(self):
         self.assertEqual(trim_partial("value \\"), "value ")
+
+    def test_unfinished_dollar_formula_is_cut(self):
+        self.assertEqual(trim_partial("times $t-2$, $t-"), "times $t-2$, ")
+        self.assertEqual(trim_partial("series $X^{1"), "series ")
+        self.assertEqual(trim_partial("result:\n$$ \\frac{a"), "result:\n")
+        self.assertEqual(trim_partial("so $X^{1}$"), "so $X^{1}$")
+
+    def test_money_while_streaming_is_kept(self):
+        self.assertEqual(trim_partial("It costs $5"), "It costs $5")
+        self.assertEqual(trim_partial("It costs $5 and $10"), "It costs $5 and $10")
+
+    def test_every_prefix_of_a_dollar_answer_shows_no_raw_formula(self):
+        answer = r"Variables $X^{1}$ and $X^{2}$ at $t-2$ [1]."
+        for i in range(len(answer) + 1):
+            vis = _visible(format_answer(trim_partial(answer[:i])))
+            self.assertNotIn("^", vis, answer[:i])
+            self.assertNotIn("{", vis, answer[:i])
 
     def test_plain_text_and_empty_unchanged(self):
         self.assertEqual(trim_partial("Plain text."), "Plain text.")

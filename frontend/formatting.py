@@ -7,6 +7,7 @@ sees raw asterisks and backslashes. This module renders:
 
     **bold**  *italic*  `code`  # headings  - / * / 1. lists (nested)
     \\( inline math \\) and \\[ display math \\]  (as readable text, not LaTeX)
+    $inline math$ and $$display math$$          (money like "$5 and $10" is left alone)
     [1] [2, 3] citation markers (small superscripts that match the source cards)
 
 Everything is HTML-escaped FIRST, so text from the model or from a PDF can never
@@ -81,6 +82,21 @@ def _tex_to_html(tex: str) -> str:
 
 
 _MATH = re.compile(r"\\\((.+?)\\\)|\\\[(.+?)\\\]", re.S)
+
+# The other common way to write math: $X^{1}$ inline and $$...$$ on its own.
+# A dollar sign is also money ("$5 and $10"), so $...$ counts as math only when
+# no space touches the inside of the dollars, no letter or digit touches the
+# outside, and the inside looks like a formula.
+_DOLLAR_BLOCK  = re.compile(r"\$\$(.+?)\$\$", re.S)
+_DOLLAR_INLINE = re.compile(r"(?<![\\$\w])\$(?![\s$])([^$\n]{1,120}?)(?<![\s\\])\$(?![\w$])")
+_LOOKS_MATH    = re.compile(r"[\\^_{}=|]|&lt;|&gt;")        # the text is HTML-escaped by now
+_SHORT_TERM    = re.compile(r"[A-Za-z](?:\s*[-+*/,]\s*[A-Za-z0-9]{1,3})*")    # t, t-2, X, x+1, i, j
+
+
+def _is_dollar_math(inner: str) -> bool:
+    if inner[:1].isdigit():                       # $5$ or $5,000 ... is money
+        return False
+    return bool(_LOOKS_MATH.search(inner) or _SHORT_TERM.fullmatch(inner))
 
 _MATH_OPEN  = '<span style="font-family:Georgia,\'Times New Roman\',serif;font-style:italic;color:#E2E8F0;">'
 _MATH_CLOSE = "</span>"
@@ -168,11 +184,16 @@ def format_answer(text: str) -> str:
     # 1. math -> placeholders (so '*' and '_' inside formulas survive the markdown rules)
     maths: list = []
 
-    def _stash(m):
-        maths.append(_MATH_OPEN + _tex_to_html(m.group(1) if m.group(1) is not None else m.group(2)) + _MATH_CLOSE)
+    def _stash_tex(tex):
+        maths.append(_MATH_OPEN + _tex_to_html(tex) + _MATH_CLOSE)
         return f"{_PH_OPEN}{len(maths) - 1}{_PH_CLOSE}"
 
+    def _stash(m):
+        return _stash_tex(m.group(1) if m.group(1) is not None else m.group(2))
+
     out = _MATH.sub(_stash, out)
+    out = _DOLLAR_BLOCK.sub(lambda m: _stash_tex(m.group(1)), out)
+    out = _DOLLAR_INLINE.sub(lambda m: _stash_tex(m.group(1)) if _is_dollar_math(m.group(1)) else m.group(0), out)
 
     # 2. line by line: headings, lists (nested by indentation), paragraphs
     html_parts: list = []
@@ -267,6 +288,9 @@ def trim_partial(text: str) -> str:
         i = text.rfind(opener)
         if i != -1 and text.find(closer, i) == -1:
             text = text[:i]
+    if text.count("$$") % 2:                           # an unfinished $$ display formula
+        text = text[:text.rfind("$$")]
+    text = re.sub(r"(?<![\\$\w])\$[A-Za-z\\][^\s$]*$", "", text)   # an unfinished $X^{1 formula
     text = re.sub(r"\[[\d,\s]*$", "", text)
     text = re.sub(r"【[^】\n]*$", "", text)          # an unfinished 【2† citation
     return text.rstrip("\\")

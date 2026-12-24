@@ -1071,7 +1071,10 @@ full upload from about 458 s to 147 s.
 - **Answers render cleanly.** The model writes markdown and LaTeX, which used to show as raw
   `*asterisks*` and `\(a \perp b\)`. `frontend/formatting.py` renders bold, italics, headings,
   nested bullet and numbered lists, and converts formulas to readable text (`a ⫫ b ∣ S`,
-  `i → m ← j`, subscripts). Anything left over, such as an unmatched `*`, is removed.
+  `i → m ← j`, subscripts). Formulas written with dollar signs (`$X^{1}$`, `$t-2$`, `$$...$$`,
+  the style the image model uses) render too. Money such as "$5 and $10" is left alone: text between
+  dollars counts as math only if it looks like a formula. Anything left over, such as an unmatched `*`,
+  is removed.
 
 ---
 
@@ -1188,7 +1191,7 @@ DocuMind/
 │   ├── test_doc_scope.py             # 29 tests: ask-about-chosen-documents, questions about a page, duplicate uploads
 │   ├── test_scope_frontend.py        # 17 tests: duplicate notice, picker labels, confidence line, not-found warning, chat and project labels, citation style, name rule, requests
 │   ├── test_index_reliability.py     # 18 tests: index consistency + keyword tokenizer
-│   ├── test_answer_format.py         # 40 tests: how answers are rendered in the chat (lists, tables, maths)
+│   ├── test_answer_format.py         # 51 tests: how answers are rendered in the chat (lists, tables, maths)
 │   ├── test_doc_year.py              # 17 tests: how a document's year is detected
 │   ├── test_streaming.py             # 7 tests: the live /query stream (order, errors, saving)
 │   ├── test_stream_client.py         # 6 tests: the frontend's stream reader
