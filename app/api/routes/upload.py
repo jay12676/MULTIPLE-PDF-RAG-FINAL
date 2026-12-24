@@ -30,8 +30,8 @@ def upload_pdfs(
 ):
     """
     Accepts one or more files and queues one Celery ingestion job per file.
-    PDFs are stored as they are; .docx, .pptx, .txt and .md files are turned into a PDF first
-    (one page per slide for a presentation). Returns without waiting for processing.
+    PDFs are stored as they are; .docx, .pptx, .xlsx, .csv, .txt and .md files are turned into a
+    PDF first (one page per slide, each sheet as a table). Returns without waiting for processing.
     A file that cannot be used is listed under "rejected", with the reason in "rejected_why".
 
     A file that is byte-for-byte the same as one already in the project (whatever it is

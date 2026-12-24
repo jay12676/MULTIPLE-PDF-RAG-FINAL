@@ -8,8 +8,11 @@ router = APIRouter()
 
 
 @router.get("/chats")
-def list_chats(project_id: str, limit: int = 50):
-    """The project's chats, most recently used first."""
+def list_chats(project_id: str, limit: int = 50, q: str = ""):
+    """The project's chats, most recently used first. With `q`: only the chats containing every
+    word of it (title, questions or answers), each with the matching part as "match"."""
+    if q.strip():
+        return chat_store.search_chats(project_id, q, limit=max(1, min(limit, 200)))
     return chat_store.list_chats(project_id, limit=max(1, min(limit, 200)))
 
 

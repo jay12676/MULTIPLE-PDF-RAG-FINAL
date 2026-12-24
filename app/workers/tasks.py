@@ -376,7 +376,8 @@ def _describe_visuals(task, pdf_path: str, found: list, filename: str) -> list:
 
 
 def _add_visual_chunks(db, project_id: str, doc_id: str, chunks: list) -> None:
-    """Embed new table/figure chunks and add them to the indexes and SQLite (caller holds the lock)."""
+    """Embed new chunks (tables, figures, short pages) and add them to the indexes and SQLite
+    (caller holds the lock)."""
     if not chunks:
         return
     texts = [search_text(c.text, c.section) for c in chunks]
@@ -738,8 +739,31 @@ def _search_check(project_id: str, why: str) -> dict:
 # ── Section headings for documents indexed before chunks knew them ─────────────
 
 # Document.headings: NULL = indexed before headings; "done" = headings, but section labels
-# from before they stopped after MAX_HEADING_PAGES; HEADINGS_DONE = current.
-HEADINGS_DONE = "labels-2"
+# from before they stopped after MAX_HEADING_PAGES; "labels-2" = before short pages were kept
+# (Chunker.MIN_PAGE_WORDS); HEADINGS_DONE = current.
+HEADINGS_DONE = "labels-3"
+
+
+def plan_short_pages(chunker: Chunker, page_texts: list, old_chunks: list) -> list:
+    """
+    [(page, text, section label)] for the short pages a new upload would keep as a passage
+    (a slide with a title and a few bullets) but this older document has no passage for.
+    Only pages with no stored paragraph chunk at all, so nothing is ever stored twice.
+    """
+    covered = {c.page_number for c in old_chunks
+               if c.level == 3 and c.section not in ("table", "figure")}
+    sections = chunker._detect_sections(page_texts) if page_texts else []
+    windows = chunker.page_windows(page_texts)
+    per_page: dict = {}
+    for page, _, _ in windows:
+        per_page[page] = per_page.get(page, 0) + 1
+    out = []
+    for page, window, heading in windows:
+        words = len(window.split())
+        if (page not in covered and per_page[page] == 1
+                and chunker.MIN_PAGE_WORDS <= words <= 20):
+            out.append((page, window, heading or chunker._section_for_page(page, sections)))
+    return out
 
 
 def plan_label_fixes(chunker: Chunker, page_texts: list, old_chunks: list) -> dict:
@@ -807,6 +831,8 @@ def add_section_headings(self, doc_id: str) -> dict:
         changes = plan_heading_upgrade(chunker, page_texts, old)
         labels = {cid: label for cid, label in plan_label_fixes(chunker, page_texts, old).items()
                   if cid not in changes}
+        short = [chunker._make_chunk(doc_id, page, 3, label, text)
+                 for page, text, label in plan_short_pages(chunker, page_texts, old)]
 
         with project_lock(project_id):
             current = db.query(models.Document).filter_by(doc_id=doc_id).first()
@@ -828,6 +854,8 @@ def add_section_headings(self, doc_id: str) -> dict:
                     vector_store.retain(project_id, keep)
                     bm25_store.retain(project_id, keep)
                     rebuild_project_indexes(db, project_id)
+                if short:                        # only the new passages are embedded
+                    _add_visual_chunks(db, project_id, doc_id, short)
                 current.headings = HEADINGS_DONE
                 db.commit()
             except Exception:
@@ -835,8 +863,9 @@ def add_section_headings(self, doc_id: str) -> dict:
                 rebuild_project_indexes(db, project_id)
                 raise
         logger.info(f"[headings] {doc.filename}: {len(changes)} chunk(s) now carry their section heading, "
-                    f"{len(labels)} section label(s) corrected")
-        return {"status": "done", "doc_id": doc_id, "updated": len(changes), "relabelled": len(labels)}
+                    f"{len(labels)} section label(s) corrected, {len(short)} short page(s) now searchable")
+        return {"status": "done", "doc_id": doc_id, "updated": len(changes), "relabelled": len(labels),
+                "short_pages": len(short)}
     finally:
         db.close()
 

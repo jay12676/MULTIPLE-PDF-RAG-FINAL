@@ -7,3 +7,14 @@ data/
 *.db
 *.faiss
 *.pkl
+
+# Secrets never go into an image: docker-compose.yml passes .env to the containers at start
+.env
+.env.*
+!.env.example
+# Not needed inside the images
+logs/
+logs_fastapi.txt
+tests/
+*.pdf
+build_explanation_pdf.py

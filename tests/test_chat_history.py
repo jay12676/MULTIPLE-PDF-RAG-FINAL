@@ -114,6 +114,59 @@ class ApiTests(_Case):
         self.assertEqual(self.client.delete(f"/chats/{s}").status_code, 404)
 
 
+class SearchTests(_Case):
+    """The search box over "Past chats"."""
+
+    def setUp(self):
+        super().setUp()
+        self.a, self.b, self.c = self.sid(), self.sid(), self.sid()
+        chat_store.save_turn(self.pid, self.a, "What is LPCMCI?", "A causal discovery method for time series [1].")
+        chat_store.save_turn(self.pid, self.b, "Explain slide 10", "It shows the rainfall chart for 2019 [1].")
+        chat_store.save_turn(self.pid, self.b, "And the autocorrelation?", "Highlighted in red [2].")
+        chat_store.save_turn(self.other, self.c, "What is LPCMCI?", "Another project.")
+
+    def ids(self, query):
+        return [c["session_id"] for c in chat_store.search_chats(self.pid, query)]
+
+    def test_finds_words_in_titles_questions_and_answers(self):
+        self.assertEqual(self.ids("lpcmci"), [self.a])                  # title, any case
+        self.assertEqual(self.ids("rainfall"), [self.b])                # in an answer
+        self.assertEqual(self.ids("autocorrelation"), [self.b])         # a later question
+
+    def test_every_word_must_be_in_the_chat(self):
+        self.assertEqual(self.ids("slide rainfall red"), [self.b])      # spread over messages
+        self.assertEqual(self.ids("lpcmci rainfall"), [])
+
+    def test_only_this_project(self):
+        self.assertNotIn(self.c, self.ids("LPCMCI"))
+
+    def test_the_matching_part_is_shown(self):
+        hit = chat_store.search_chats(self.pid, "rainfall")[0]
+        self.assertIn("rainfall chart", hit["match"])
+        self.assertEqual(hit["questions"], 2)
+
+    def test_wildcards_are_plain_characters(self):
+        self.assertEqual(self.ids("%"), [])
+        self.assertEqual(self.ids("_"), [])
+
+    def test_empty_query_finds_nothing(self):
+        self.assertEqual(self.ids("   "), [])
+
+    def test_api_with_q(self):
+        client = TestClient(app)
+        hits = client.get("/chats", params={"project_id": self.pid, "q": "rainfall"}).json()
+        self.assertEqual([h["session_id"] for h in hits], [self.b])
+        everything = client.get("/chats", params={"project_id": self.pid}).json()
+        self.assertEqual(len(everything), 2)
+
+    def test_snippet_cuts_around_the_word(self):
+        text = "word " * 60 + "NEEDLE in the middle " + "word " * 60
+        piece = chat_store.snippet(text, ["needle"])
+        self.assertIn("NEEDLE", piece)
+        self.assertTrue(piece.startswith("…") and piece.endswith("…"))
+        self.assertLessEqual(len(piece), chat_store.SNIPPET_CHARS + 2)
+
+
 class QueryRouteTests(_Case):
     def test_reopened_chat_uses_saved_history_when_redis_expired(self):
         s = self.sid()

@@ -261,5 +261,97 @@ class RerankerSeesTheHeadingTests(unittest.TestCase):
         self.assertTrue(pairs[0][1].startswith("SQL Injection Feature Engineering\n"))
 
 
+class ShortPageUpgradeTests(unittest.TestCase):
+    """Older documents get a passage for their short pages (slides), once, nothing else changes."""
+
+    PAGES = ["Climate study\nKick-off meeting",
+             FILLER + " " + FILLER,
+             "Rainfall chart\n2019 820 mm\n2020 640 mm",
+             "Thanks"]
+
+    def setUp(self):
+        from app.storage import models
+        from app.storage.db import SessionLocal
+        self.models, self.SessionLocal = models, SessionLocal
+        self.tmp = tempfile.mkdtemp(prefix="shortpages-")
+        self.pdf = os.path.join(self.tmp, "deck.pdf")
+        doc = fitz.open()
+        for text in self.PAGES:
+            page = doc.new_page(width=720, height=405)
+            page.insert_textbox(fitz.Rect(40, 40, 680, 380), text, fontsize=14)
+        doc.save(self.pdf); doc.close()
+        self.pid = f"shortpages-{uuid.uuid4().hex[:8]}"
+        self.doc_id = str(uuid.uuid4())
+        self._index_before_short_pages()
+
+    def tearDown(self):
+        from app.storage.bm25_store import bm25_store
+        from app.storage.vector_store import vector_store
+        db = self.SessionLocal()
+        db.query(self.models.Chunk).filter_by(project_id=self.pid).delete()
+        db.query(self.models.Document).filter_by(project_id=self.pid).delete()
+        db.commit(); db.close()
+        vector_store.delete_project(self.pid); bm25_store.delete_project(self.pid)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _index_before_short_pages(self):
+        """Indexed with the old rule: a paragraph passage needed more than 20 words."""
+        from app.ingestion.pdf_parser import PDFParser
+        from app.storage.index_rebuild import rebuild_project_indexes
+        db = self.SessionLocal()
+        db.add(self.models.Document(doc_id=self.doc_id, project_id=self.pid, filename="deck.pdf",
+                                    file_path=self.pdf, status="indexed", headings="labels-2"))
+        for c in Chunker().chunk_document(self.doc_id, PDFParser().parse(self.pdf)):
+            if c.level == 3 and c.word_count <= 20:
+                continue
+            db.add(self.models.Chunk(chunk_id=c.chunk_id, doc_id=self.doc_id, project_id=self.pid,
+                                     page_number=c.page_number, level=c.level, section=c.section,
+                                     text=c.text, word_count=c.word_count))
+        db.commit()
+        rebuild_project_indexes(db, self.pid)
+        db.close()
+
+    def _paragraph_pages(self):
+        db = self.SessionLocal()
+        pages = sorted(c.page_number for c in db.query(self.models.Chunk).filter_by(doc_id=self.doc_id, level=3))
+        db.close()
+        return pages
+
+    def test_plan_finds_only_short_pages_without_a_passage(self):
+        from app.workers.tasks import plan_short_pages
+        texts = [(i + 1, t) for i, t in enumerate(self.PAGES)]
+        old = [mock.Mock(level=3, section="main", page_number=2)]
+        self.assertEqual([p for p, _, _ in plan_short_pages(Chunker(), texts, old)], [1, 3])  # "Thanks": 1 word
+
+    def test_upgrade_adds_the_short_slides_once(self):
+        from app.workers.tasks import HEADINGS_DONE, add_section_headings, upgrade_old_documents
+        self.assertEqual(self._paragraph_pages(), [2])
+        with mock.patch.object(add_section_headings, "delay") as queued:
+            upgrade_old_documents()
+        self.assertIn(mock.call(self.doc_id), queued.call_args_list)      # "labels-2" is out of date
+        result = add_section_headings.apply(args=[self.doc_id]).get()
+        self.assertEqual(result["short_pages"], 2)
+        self.assertEqual(self._paragraph_pages(), [1, 2, 3])
+
+        # the new passages are searchable, and every chunk is in both indexes exactly once
+        from app.retrieval.hybrid_search import hybrid_search
+        from app.storage.bm25_store import bm25_store
+        from app.storage.vector_store import vector_store
+        db = self.SessionLocal()
+        rows = {c.chunk_id: c.page_number for c in db.query(self.models.Chunk).filter_by(project_id=self.pid)}
+        flag = db.query(self.models.Document).filter_by(doc_id=self.doc_id).first().headings
+        db.close()
+        self.assertEqual(flag, HEADINGS_DONE)
+        hits = [rows[cid] for cid, _ in hybrid_search(self.pid, "rainfall 2019 mm", top_k=3) if cid in rows]
+        self.assertEqual(hits[0], 3)
+        positions, missing = vector_store.retain(self.pid, set(rows))
+        self.assertEqual((set(positions), missing), (set(rows), []))
+        self.assertEqual(bm25_store.retain(self.pid, set(rows)), set(rows))
+
+        # a second run changes nothing
+        self.assertEqual(add_section_headings.apply(args=[self.doc_id]).get()["status"], "skipped")
+        self.assertEqual(self._paragraph_pages(), [1, 2, 3])
+
+
 if __name__ == "__main__":
     unittest.main(argv=["x"], verbosity=1)  # exits non-zero when a test fails (CI relies on it)

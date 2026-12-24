@@ -13,8 +13,6 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app/  ./app/
-COPY .env  .env
-
 RUN mkdir -p data/uploads data/indexes data/db
 
 # Single threaded worker (NOT 4 forked processes) so the ML model is loaded

@@ -9,8 +9,11 @@ questions) works exactly as for a PDF.
          text (with bullet levels), tables, pictures, the data of charts as a table, and the
          speaker notes; a slide with a lot on it is shrunk to fit its page
   .txt   the text, paragraph by paragraph (UTF-8, else Windows-1252)
+  .xlsx  one or more pages per sheet, each sheet a table with its name as the heading (the
+         values Excel last calculated, not the formulas); at most MAX_SHEET_ROWS rows a sheet
+  .csv   the same, as one sheet (comma, semicolon or tab, found by itself)
 
-Old binary .doc and .ppt files are not supported: save them as .docx / .pptx first.
+Old binary .doc, .ppt and .xls files are not supported: save them as .docx / .pptx / .xlsx first.
 """
 import html
 import io
@@ -19,8 +22,10 @@ import re
 
 import fitz
 
-SUPPORTED = (".pdf", ".docx", ".pptx", ".txt", ".md")
-LEGACY = {".doc": ".docx", ".ppt": ".pptx"}
+SUPPORTED = (".pdf", ".docx", ".pptx", ".txt", ".md", ".xlsx", ".csv")
+LEGACY = {".doc": ".docx", ".ppt": ".pptx", ".xls": ".xlsx"}
+MAX_SHEET_ROWS = 3000          # rows kept per sheet (a bigger one says how many were left out)
+MAX_SHEET_COLS = 40
 
 A4 = fitz.paper_rect("a4")
 MARGIN = 54
@@ -58,7 +63,7 @@ def unsupported_reason(filename: str) -> str:
     ext = os.path.splitext((filename or "").lower())[1]
     if ext in LEGACY:
         return f"old {ext} format: save it as {LEGACY[ext]} and upload that"
-    return "not a PDF, Word (.docx), PowerPoint (.pptx) or text file"
+    return "not a PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx), CSV or text file"
 
 
 def title_of(filename: str) -> str:
@@ -80,6 +85,10 @@ def to_pdf(content: bytes, filename: str) -> bytes:
             return _docx_pdf(content)
         if kind == ".pptx":
             return _pptx_pdf(content)
+        if kind == ".xlsx":
+            return _xlsx_pdf(content)
+        if kind == ".csv":
+            return _csv_pdf(content)
     except ConvertError:
         raise
     except Exception as e:
@@ -380,3 +389,97 @@ def _pptx_pdf(content: bytes) -> bytes:
     data = doc.tobytes()
     doc.close()
     return _finish(data)
+
+
+# ── Excel and CSV ───────────────────────────────────────────────────────────
+
+_SHEET_CSS = _CSS + """
+body { font-size: 9pt; }
+td, th { padding: 1pt 4pt; }
+.more { color: #555; font-size: 8.5pt; }
+"""
+LANDSCAPE = fitz.Rect(0, 0, A4.height, A4.width)
+
+
+def _cell(v) -> str:
+    """A cell value as text: 1250.0 -> 1250, dates without a midnight time."""
+    import datetime
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    if isinstance(v, float):
+        return f"{v:.10g}"
+    if isinstance(v, datetime.datetime):
+        return v.date().isoformat() if v.time() == datetime.time(0) else v.isoformat(sep=" ", timespec="minutes")
+    if isinstance(v, (datetime.date, datetime.time)):
+        return v.isoformat()
+    return str(v).strip()
+
+
+def _trim(rows: list) -> tuple:
+    """Rows without empty rows and empty trailing columns, at most MAX_SHEET_ROWS; (rows, dropped)."""
+    rows = [[_cell(v) for v in r[:MAX_SHEET_COLS]] for r in rows]
+    rows = [r for r in rows if any(c for c in r)]
+    width = max((max((i + 1 for i, c in enumerate(r) if c), default=0) for r in rows), default=0)
+    rows = [r[:width] + [""] * (width - len(r[:width])) for r in rows]
+    dropped = max(0, len(rows) - MAX_SHEET_ROWS)
+    return rows[:MAX_SHEET_ROWS], dropped
+
+
+def _sheets_pdf(sheets: list) -> bytes:
+    """[(sheet name, rows)] -> a landscape PDF, every sheet starting on a new page."""
+    kept = []
+    for name, rows in sheets:
+        rows, dropped = _trim(rows)
+        if rows:
+            kept.append((name, rows, dropped))
+    if not kept:
+        raise ConvertError("the spreadsheet has no data")
+    buf = io.BytesIO()
+    writer = fitz.DocumentWriter(buf)
+    area = LANDSCAPE + (36, 36, -36, -36)
+    for name, rows, dropped in kept:
+        body = f"<h2>Sheet: {_esc(name)}</h2>" + _table_html(rows)
+        if dropped:
+            body += (f'<p class="more">This sheet has more rows: only the first {MAX_SHEET_ROWS} '
+                     f'are read.</p>')
+        story = fitz.Story(html=f"<html><body>{body}</body></html>", user_css=_SHEET_CSS)
+        more = 1
+        while more:
+            device = writer.begin_page(LANDSCAPE)
+            more, _ = story.place(area)
+            story.draw(device)
+            writer.end_page()
+    writer.close()
+    return _finish(buf.getvalue())
+
+
+def _xlsx_pdf(content: bytes) -> bytes:
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+    try:
+        sheets = []
+        for ws in wb.worksheets:
+            rows = []
+            for row in ws.iter_rows(values_only=True):
+                rows.append(list(row))
+                if len(rows) > MAX_SHEET_ROWS * 2:          # plenty, even after empty rows go
+                    break
+            sheets.append((ws.title, rows))
+    finally:
+        wb.close()
+    return _sheets_pdf(sheets)
+
+
+def _csv_pdf(content: bytes) -> bytes:
+    import csv
+    text = _decode(content)
+    if not text.strip():
+        raise ConvertError("the file is empty")
+    try:
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
+    except csv.Error:
+        dialect = csv.excel
+    rows = list(csv.reader(io.StringIO(text), dialect))
+    return _sheets_pdf([("data", rows)])

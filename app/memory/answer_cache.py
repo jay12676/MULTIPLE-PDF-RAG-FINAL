@@ -5,6 +5,9 @@ When the same question is asked again about the same documents, the saved answer
 in about a second, without searching or calling the AI (so it does not use the daily limit).
 
 A saved answer is used only when all of these hold:
+  - it is the same question, or the same question worded differently: "Explain LPCMCI",
+    "What is LPCMCI?" and "Tell me about LPCMCI" all have the signature "lpcmci" (see
+    signature(): only wording words are dropped, the other words must match in order)
   - the question means the same on its own: one that leans on the conversation ("why?",
     "explain that more simply") is never answered from here
   - the same PDFs are ticked in "Use these PDFs"
@@ -41,6 +44,38 @@ def normalize(question: str) -> str:
     return q.rstrip(" ?!.").strip()
 
 
+# Words that only shape the wording of a question, not what it asks. Everything else counts,
+# in order: how / why / when / where / who / which, not / no / without, and / or, briefly /
+# detail / simply, numbers and every topic word. So "advantages" vs "disadvantages", "A cause
+# B" vs "B cause A", "how" vs "why", "slide 10" vs "slide 11" stay different questions.
+FORM_WORDS = frozenset("""
+a an the is are was were be been being do does did can could would will shall should may might
+i me my you your we us our please kindly just tell explain describe what whats give show shows
+say says said mean means meaning about of on in at to for from by with into regarding
+there here let know want like need help find out list provide summarize summarise summary
+""".split())
+
+
+def _stem(word: str) -> str:
+    """'charts' -> 'chart', 'studies' -> 'study', 'pearl's' -> 'pearl' (light, on purpose)."""
+    if word.endswith("'s"):
+        word = word[:-2]
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        return word[:-1]
+    return word
+
+
+def signature(question: str) -> str:
+    """What the question asks, without its wording: "Explain slide 10" -> "slide 10"."""
+    raw = re.findall(r"[A-Za-z0-9]+(?:'[A-Za-z]+)?", (question or "").replace("’", "'"))
+    # a capital "A" on its own is a name ("Does A cause B?"), not the word "a"
+    words = ["var-a" if w == "A" else w.lower() for w in raw]
+    kept = [_stem(w) for w in words if w not in FORM_WORDS and _stem(w) not in FORM_WORDS]
+    return " ".join(kept) or normalize(question)
+
+
 def can_use(question: str, history: List[dict]) -> bool:
     """False when the question depends on the conversation, or the cache is switched off."""
     if not settings.ANSWER_CACHE or not normalize(question):
@@ -68,7 +103,7 @@ def fingerprint(project_id: str, doc_ids: Optional[List[str]]) -> str:
 
 def key(project_id: str, question: str, doc_ids: Optional[List[str]], content_print: str, top_k: int = 20) -> str:
     scope = ",".join(sorted(d for d in (doc_ids or []) if d))
-    raw = json.dumps([project_id, normalize(question), scope, content_print, top_k])
+    raw = json.dumps([project_id, signature(question), scope, content_print, top_k])
     return f"{PREFIX}{project_id}:{hashlib.sha1(raw.encode()).hexdigest()}"
 
 

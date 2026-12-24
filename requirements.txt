@@ -20,9 +20,10 @@ rank-bm25
 pymupdf
 pytesseract
 Pillow
-# Word and PowerPoint uploads are turned into a PDF (app/ingestion/convert.py)
+# Word, PowerPoint and Excel uploads are turned into a PDF (app/ingestion/convert.py)
 python-docx
 python-pptx
+openpyxl
 
 # Backend
 fastapi

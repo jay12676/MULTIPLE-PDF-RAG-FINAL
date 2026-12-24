@@ -30,6 +30,31 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(AC.normalize("  What is on PAGE 1 ?"), AC.normalize("what is on page 1"))
         self.assertNotEqual(AC.normalize("What is on page 1?"), AC.normalize("What is on page 2?"))
 
+    def test_same_question_in_other_words(self):
+        same = [("Explain LPCMCI", "What is LPCMCI?"), ("Tell me about LPCMCI", "Can you describe LPCMCI please"),
+                ("Explain slide 10", "What is slide 10 about?"),
+                ("What does the chart on page 5 show?", "Explain the chart on page 5"),
+                ("Which charts are in the deck?", "Which chart is in the deck")]
+        for a, b in same:
+            self.assertEqual(AC.signature(a), AC.signature(b), (a, b))
+            self.assertEqual(AC.key("p", a, None, "f"), AC.key("p", b, None, "f"))
+
+    def test_different_questions_stay_different(self):
+        different = [("What are the advantages of LPCMCI?", "What are the disadvantages of LPCMCI?"),
+                     ("Does A cause B?", "Does B cause A?"),
+                     ("How does PCMCI work?", "Why does PCMCI work?"),
+                     ("Explain slide 10", "Explain slide 11"),
+                     ("Explain LPCMCI briefly", "Explain LPCMCI in detail"),
+                     ("What is not covered in chapter 2?", "What is covered in chapter 2?"),
+                     ("Compare Pearl and LPCMCI", "Compare Pearl or LPCMCI"),
+                     ("What does Pearl say about confounders?", "What does Pearl's book say about confounding?")]
+        for a, b in different:
+            self.assertNotEqual(AC.signature(a), AC.signature(b), (a, b))
+
+    def test_question_of_only_wording_words_falls_back_to_the_text(self):
+        self.assertEqual(AC.signature("Please explain?"), AC.normalize("Please explain?"))
+        self.assertNotEqual(AC.signature("Please explain"), AC.signature("Please describe"))
+
     def test_follow_ups_are_never_answered_from_the_cache(self):
         history = [{"role": "user", "content": "What is LPCMCI?"}, {"role": "assistant", "content": "A method."}]
         self.assertTrue(AC.can_use("What is LPCMCI?", []))
@@ -170,7 +195,7 @@ class QueryRouteTests(_Project):
 
     def test_second_time_is_instant_and_identical(self):
         first = self.ask()
-        second = self.ask("  what is x ")
+        second = self.ask("  Explain X please ")                           # other words, same question
         self.assertEqual(self.calls, 1)                                    # no second AI call
         self.assertEqual(self.text(second), self.text(first))
         self.assertTrue(self.meta(second)["cached"])

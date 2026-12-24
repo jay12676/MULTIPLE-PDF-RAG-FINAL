@@ -214,9 +214,13 @@ class APIClient:
 
     # ── Chat history ────────────────────────────────────────────────────
 
-    def list_chats(self, project_id: str) -> list:
+    def list_chats(self, project_id: str, query: str = "") -> list:
+        """The project's saved chats; with `query`, only those containing all its words."""
+        params = {"project_id": project_id}
+        if (query or "").strip():
+            params["q"] = query.strip()
         try:
-            resp = requests.get(f"{self.base_url}/chats", params={"project_id": project_id}, timeout=10)
+            resp = requests.get(f"{self.base_url}/chats", params=params, timeout=10)
         except requests.RequestException:
             return []
         return _safe_json(resp, []) if resp.ok else []

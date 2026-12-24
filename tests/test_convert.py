@@ -231,6 +231,77 @@ class TextTests(unittest.TestCase):
             C.to_pdf(b"  \n ", "empty.txt")
 
 
+def _xlsx(rows_in_big_sheet=5) -> bytes:
+    import datetime
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sales"
+    ws.append(["Region", "Q1", "Q2", "Updated"])
+    ws.append(["North", 120, 140.5, datetime.datetime(2026, 3, 31)])
+    ws.append(["South", 90, 75, datetime.date(2026, 4, 1)])
+    ws.append([])                                           # an empty row in the middle
+    ws.append(["Total", 210, 215.5, None])
+    big = wb.create_sheet("Log")
+    big.append(["Day", "Visitors"])
+    for i in range(rows_in_big_sheet):
+        big.append([f"day {i}", i * 10])
+    wb.create_sheet("Empty")
+    buf = io.BytesIO(); wb.save(buf)
+    return buf.getvalue()
+
+
+class SpreadsheetTests(unittest.TestCase):
+
+    def test_every_sheet_with_its_name_and_values(self):
+        pages = _text(C.to_pdf(_xlsx(), "sales.xlsx"))
+        everything = "".join(pages)
+        self.assertIn("Sheet: Sales", pages[0])
+        for part in ("Region", "North", "140.5", "2026-03-31", "2026-04-01", "Total", "215.5"):
+            self.assertIn(part, pages[0], part)
+        self.assertIn("Sheet: Log", everything)
+        self.assertNotIn("Sheet: Empty", everything)                 # an empty sheet is skipped
+
+    def test_each_sheet_starts_on_its_own_page(self):
+        pages = _text(C.to_pdf(_xlsx(), "sales.xlsx"))
+        self.assertEqual(len(pages), 2)
+        self.assertIn("Sheet: Log", pages[1])
+
+    def test_pages_are_landscape(self):
+        page = fitz.open("pdf", C.to_pdf(_xlsx(), "sales.xlsx"))[0]
+        self.assertGreater(page.rect.width, page.rect.height)
+
+    def test_big_sheet_is_cut_with_a_note(self):
+        with mock.patch.object(C, "MAX_SHEET_ROWS", 50):
+            everything = "".join(_text(C.to_pdf(_xlsx(rows_in_big_sheet=200), "big.xlsx")))
+        self.assertIn("day 48", everything)
+        self.assertNotIn("day 120", everything)
+        self.assertIn("only the first 50 are read", everything)
+
+    def test_sheet_is_found_as_a_table(self):
+        from app.ingestion.visuals import find_visuals
+        page = fitz.open("pdf", C.to_pdf(_xlsx(), "sales.xlsx"))[0]
+        self.assertIn("table", [v.kind for v in find_visuals(page, 1)])
+
+    def test_csv_with_commas_or_semicolons(self):
+        for data in (b"name,score\nAsha,91\nRavi,78\n", b"name;score\nAsha;91\nRavi;78\n"):
+            text = _text(C.to_pdf(data, "scores.csv"))[0]
+            for part in ("name", "score", "Asha", "91", "Ravi"):
+                self.assertIn(part, text, data)
+            self.assertNotIn(";", text)
+
+    def test_empty_spreadsheets_are_errors(self):
+        import openpyxl
+        buf = io.BytesIO(); openpyxl.Workbook().save(buf)
+        for data, name in ((buf.getvalue(), "empty.xlsx"), (b"", "empty.csv"), (b",,\n,,", "blank.csv")):
+            with self.assertRaises(C.ConvertError, msg=name):
+                C.to_pdf(data, name)
+
+    def test_old_xls_gets_a_clear_reason(self):
+        self.assertEqual(C.kind_of("old.xls"), "")
+        self.assertIn("save it as .xlsx", C.unsupported_reason("old.xls"))
+
+
 class UploadTests(unittest.TestCase):
     """POST /upload with Word / PowerPoint / text files (the background job is faked)."""
 
@@ -277,6 +348,15 @@ class UploadTests(unittest.TestCase):
                 self.assertEqual(f.read(5), b"%PDF-")
         self.assertEqual(fitz.open(self._doc("deck.pptx").file_path).page_count, 3)
         self.assertEqual(self.delay.call_count, 3)
+
+    def test_excel_and_csv_are_stored_as_pdf(self):
+        r = self.post([("sales.xlsx", _xlsx()), ("scores.csv", b"name,score\nAsha,91\n"),
+                       ("old.xls", b"\xd0\xcf\x11\xe0")]).json()
+        self.assertEqual(sorted(a["filename"] for a in r["accepted"]), ["sales.xlsx", "scores.csv"])
+        self.assertEqual(self._doc("sales.xlsx").title, "sales")
+        self.assertIn("save it as .xlsx", r["rejected_why"]["old.xls"])
+        with open(self._doc("scores.csv").file_path, "rb") as f:
+            self.assertEqual(f.read(5), b"%PDF-")
 
     def test_same_word_file_twice_is_a_duplicate(self):
         data = _docx(3)

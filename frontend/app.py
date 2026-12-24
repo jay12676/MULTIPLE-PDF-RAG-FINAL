@@ -75,6 +75,11 @@ def _get_chats(project_id: str):
     return api.list_chats(project_id)
 
 
+@st.cache_data(ttl=10, show_spinner=False)
+def _search_chats(project_id: str, query: str):
+    return api.list_chats(project_id, query)
+
+
 def _remember_chat():
     """Put the open chat in the address bar, so a refresh reopens it."""
     if st.session_state.get("messages"):
@@ -599,11 +604,12 @@ with st.sidebar:
     st.markdown('<div class="section-label">📤 Upload documents</div>', unsafe_allow_html=True)
 
     uploaded = st.file_uploader(
-        "Drop PDFs, Word, PowerPoint or text files here",
-        type=["pdf", "docx", "pptx", "txt", "md"],
-        help="PDF, Word (.docx), PowerPoint (.pptx) and text (.txt, .md). Word, PowerPoint and text "
-             "files are turned into a PDF, one page per slide, so page and slide questions work "
-             "the same. Old .doc / .ppt files: save them as .docx / .pptx first.",
+        "Drop PDFs, Word, PowerPoint, Excel, CSV or text files here",
+        type=["pdf", "docx", "pptx", "xlsx", "csv", "txt", "md"],
+        help="PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx), CSV and text (.txt, .md). They "
+             "are turned into a PDF: one page per slide, each spreadsheet sheet as a table, so page "
+             "and slide questions work the same. Old .doc / .ppt / .xls files: save them as "
+             ".docx / .pptx / .xlsx first.",
         accept_multiple_files=True,
         label_visibility="collapsed",
         key=f"uploader_{st.session_state['uploader_key']}",
@@ -671,7 +677,7 @@ with st.sidebar:
 
     if not docs:
         st.markdown(
-            '<p style="color:#A0AEC0;font-size:0.8rem;">No documents yet. Upload PDFs, Word, PowerPoint or text files above.</p>',
+            '<p style="color:#A0AEC0;font-size:0.8rem;">No documents yet. Upload PDFs, Word, PowerPoint, Excel or text files above.</p>',
             unsafe_allow_html=True,
         )
     else:
@@ -818,9 +824,20 @@ with st.sidebar:
 
     # ── Past chats ───────────────────────────────────────────────────────────
     st.markdown('<div class="section-label">🕘 Past chats</div>', unsafe_allow_html=True)
-    _chats = _get_chats(st.session_state["project_id"])
-    if not _chats:
+    _all_chats = _get_chats(st.session_state["project_id"])
+    _chat_query = ""
+    if _all_chats:
+        _chat_query = st.text_input("Search past chats", key="chat_search", label_visibility="collapsed",
+                                    placeholder="🔍 Search past chats",
+                                    help="Finds the chats that contain every word you type, in a "
+                                         "question or an answer.").strip()
+    _chats = _search_chats(st.session_state["project_id"], _chat_query) if _chat_query else _all_chats
+    if not _all_chats:
         st.caption("No saved chats yet. Your questions are saved here automatically.")
+    elif _chat_query and not _chats:
+        st.caption(f"No chat contains \"{_chat_query}\".")
+    elif _chat_query:
+        st.caption(f"{len(_chats)} chat{'s' if len(_chats) != 1 else ''} found")
     for _chat in _chats[:20]:
         _sid = _chat["session_id"]
         _current = _sid == st.session_state["session_id"]
@@ -838,6 +855,8 @@ with st.sidebar:
                     st.error("That chat could not be opened.")
                     _get_chats.clear()
                 st.rerun()
+            if _chat.get("match"):                       # searching: where the words are
+                st.caption(_chat["match"])
         with col_del:
             if st.button("", icon=":material/delete:", key=f"delchat_{_sid}",
                          help="Delete this chat", use_container_width=True):
@@ -845,6 +864,7 @@ with st.sidebar:
                 if _current:
                     _start_new_chat()
                 _get_chats.clear()
+                _search_chats.clear()
                 st.rerun()
 
 

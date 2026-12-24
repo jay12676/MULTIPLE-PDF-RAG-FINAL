@@ -474,20 +474,25 @@ suggests asking about the page instead.
 **Short slides are searchable on their own.** A page became a search passage only with more than
 20 words, so a slide with a title and a few bullets had none: its text sat inside a neighbouring
 section and *"What does slide 3 show?"* could not find it. Now a page's text is kept from 4 words
-when it is the page's only passage (`MIN_PAGE_WORDS` in `app/ingestion/chunker.py`). This applies
-to new uploads.
+when it is the page's only passage (`MIN_PAGE_WORDS` in `app/ingestion/chunker.py`). Documents
+uploaded before were brought up to date once when the worker started (`plan_short_pages`, part
+of the one-time upgrade): only the missing short pages were embedded and added, nothing else
+changed (LPCMCI 2 slides, Pearl 1 page). The free search check stayed at 100%.
 
-### Word, PowerPoint and text files
+### Word, PowerPoint, Excel, CSV and text files
 
-Besides PDFs, the uploader takes **Word (.docx)**, **PowerPoint (.pptx)** and **text (.txt, .md)**
-files. Each is turned into a PDF the moment it arrives (`app/ingestion/convert.py`, with
-python-docx and python-pptx, no AI), so everything after that, search, citations, page view,
-tables and charts, page and slide questions, works exactly as for a PDF:
+Besides PDFs, the uploader takes **Word (.docx)**, **PowerPoint (.pptx)**, **Excel (.xlsx)**,
+**CSV** and **text (.txt, .md)** files. Each is turned into a PDF the moment it arrives
+(`app/ingestion/convert.py`, with python-docx, python-pptx and openpyxl, no AI), so everything
+after that, search, citations, page view, tables and charts, page and slide questions, works
+exactly as for a PDF:
 
 | File | What the PDF keeps |
 |---|---|
 | Word | headings, paragraphs (bold and italic), bullet lists, tables and pictures, in order |
 | PowerPoint | **one page per slide** with the slide number in the corner, so "slide 7" is page 7: title, text with bullet levels, tables, pictures, the data of charts as a table (so the numbers are searchable) and the speaker notes. A crowded slide is shrunk to fit its page |
+| Excel | every sheet starts on a new landscape page, as a table with "Sheet: name" above it; the values Excel last calculated (not the formulas), dates as 2026-03-31; empty rows and sheets are skipped; at most 3000 rows a sheet (a note says when more were left out) |
+| CSV | the same, as one sheet; comma, semicolon or tab is found by itself |
 | Text | the text, paragraph by paragraph (UTF-8, else Windows-1252) |
 
 The type is decided from the file name and its first bytes, not from what the browser says. The
@@ -495,10 +500,12 @@ same file uploaded twice is still a duplicate (its original bytes are compared).
 cannot be used is listed with the reason, for example *"old .doc format: save it as .docx and
 upload that"* or *"could not read this .docx file"*. Checked live: a 4-slide deck answered *"What
 does slide 3 show?"* with the chart's numbers, citing slide 3 (81%), and a Word report answered
-*"By how much did sales grow?"* with "12 percent" (84%).
+*"By how much did sales grow?"* with "12 percent" (84%), and an Excel file answered *"What were the
+Q2 sales in the North region?"* with "140.5".
 
-Not covered: old binary .doc / .ppt files, Excel, and the exact look of a slide (positions,
-colours and drawn shapes are not kept, only their content).
+Not covered: old binary .doc / .ppt / .xls files (rejected with "save it as .docx / .pptx /
+.xlsx"), and the exact look of a slide (positions, colours and drawn shapes are not kept, only
+their content).
 
 ### Tables and charts are read, not lost
 
@@ -1075,8 +1082,23 @@ used only when:
 | The documents have not changed | The key holds a fingerprint of every stored passage of those documents, so an upload, a delete or charts read again give a new key |
 | It was a good answer | Sources, at least 50% confidence and the answer check did not find it unsupported; errors and "not in your documents" answers are never kept |
 
-The question may be written differently ("What is on page 1?" and "what is on page 1" are the
-same). A saved answer still goes into the chat history and the follow-up memory, and the audit
+**The same question in other words counts too.** A question is compared by its *signature*: the
+words that only shape the wording ("what is", "explain", "tell me about", "please", "does … show")
+are dropped, a plural becomes singular, and every other word must match **in the same order**.
+So *"Explain LPCMCI"*, *"What is LPCMCI?"* and *"Tell me about LPCMCI"* share one saved answer
+(measured: *"Explain slide 10 of the LPCMCI slides"* 6.2 s, then *"What is slide 10 of the LPCMCI
+slides about?"* 0.3 s, the same answer). It is strict on purpose, so a different question never
+gets a wrong answer:
+
+| Stay different | Because |
+|---|---|
+| "advantages" / "disadvantages" | different words |
+| "Does A cause B?" / "Does B cause A?" | different order |
+| "How does it work?" / "Why does it work?" | how, why, when, where, who and which count |
+| "slide 10" / "slide 11" | numbers count |
+| "briefly" / "in detail", "not covered" / "covered", "and" / "or" | these words count |
+
+A question made only of wording words is compared as written. A saved answer still goes into the chat history and the follow-up memory, and the audit
 log records it as "saved answer". Under it the chat shows *"⚡ Instant answer…"* and a **↻ Fresh
 answer** button that asks the AI again and keeps the new answer instead. `ANSWER_CACHE=false`
 turns it off; if Redis cannot be reached the question is simply answered normally.
@@ -1178,7 +1200,7 @@ DocuMind/
 │   ├── config.py                     # settings loaded from .env
 │   │
 │   ├── api/routes/
-│   │   ├── upload.py                 # POST /upload — PDF, Word, PowerPoint, text; skips identical files
+│   │   ├── upload.py                 # POST /upload — PDF, Word, PowerPoint, Excel, CSV, text; skips identical files
 │   │   ├── query.py                  # POST /query — SSE answer (optional doc_ids)
 │   │   ├── documents.py              # GET /documents, DELETE /documents/{doc_id}
 │   │   ├── jobs.py                   # GET /jobs/{job_id}
@@ -1197,7 +1219,7 @@ DocuMind/
 │   │   ├── chunker.py                # levels 1-3 (level 4 implemented, not run) + table/figure chunks
 │   │   ├── visuals.py                # tables -> Markdown, figures -> image-model description / OCR
 │   │   ├── page_numbers.py           # printed page / slide numbers ("slide 10" is not PDF page 10)
-│   │   ├── convert.py                # Word / PowerPoint / text -> PDF on upload (one page per slide)
+│   │   ├── convert.py                # Word / PowerPoint / Excel / CSV / text -> PDF on upload
 │   │   └── embedder.py               # fastembed / ONNX batch embedding
 │   │
 │   ├── storage/
@@ -1252,8 +1274,8 @@ DocuMind/
 │   ├── test_project_names.py         # 8 tests: unsafe project names are refused everywhere
 │   ├── test_scoped_features.py       # 8 tests: "Use these PDFs" in contradictions, gaps, questions, insights, timeline, brief
 │   ├── test_projects.py              # 2 tests: the project list (counts, newest first)
-│   ├── test_chat_history.py          # 12 tests: saving, reopening, continuing and deleting chats
-│   ├── test_answer_cache.py          # 19 tests: instant answers only for the same standalone question, PDFs and documents; good answers only; "Fresh answer"
+│   ├── test_chat_history.py          # 20 tests: saving, reopening, continuing, deleting and searching chats
+│   ├── test_answer_cache.py          # 22 tests: instant answers for the same standalone question (also in other words), PDFs and documents; good answers only; "Fresh answer"
 │   ├── test_answer_check.py          # 28 tests: confidence = how well the PDFs back the answer
 │   ├── test_doc_scope.py             # 29 tests: ask-about-chosen-documents, questions about a page, duplicate uploads
 │   ├── test_scope_frontend.py        # 17 tests: duplicate notice, picker labels, confidence line, not-found warning, chat and project labels, citation style, name rule, requests
@@ -1272,9 +1294,9 @@ DocuMind/
 │   ├── test_quality_frontend.py      # 10 tests: page-view captions, badges, the report table, requests
 │   ├── test_ragas_eval.py            # 18 tests: RAGAS scores, picking questions, alerts (complete runs only), cleaned answers, timetable, endpoints
 │   ├── test_llm_backup.py            # 28 tests: when the backup model answers, and when it must not; the other provider behind both GROQ models
-│   ├── test_convert.py               # 27 tests: Word / PowerPoint / text to PDF, slide = page, upload reasons, short slides searchable
+│   ├── test_convert.py               # 36 tests: Word / PowerPoint / Excel / CSV / text to PDF, slide = page, upload reasons, short slides searchable
 │   ├── test_page_numbers.py          # 17 tests: printed page / slide numbers (labels, margins), page-only questions, "slide 10" finds it, upgrade of older uploads
-│   ├── test_section_headings.py      # 12 tests: what is a heading, section labels stop after 4 pages, carried to the next page, upgrade of older uploads, search finds a continued list
+│   ├── test_section_headings.py      # 14 tests: what is a heading, section labels stop after 4 pages, carried to the next page, upgrade of older uploads (headings, short pages), search finds a continued list
 │   ├── test_ai_errors.py             # 16 tests: clear messages when the AI's limit is used up, saved results kept
 │   ├── test_ai_error_client.py       # 6 tests: the UI keeps and shows why an AI feature failed
 │   └── test_chat_export.py           # 13 tests: downloading a chat as Markdown or PDF
@@ -1300,7 +1322,7 @@ DocuMind/
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| POST | `/upload` | Upload PDF, Word (.docx), PowerPoint (.pptx) or text (.txt, .md) files, any count. Non-PDFs are turned into a PDF. A file identical to one already in the project is skipped and listed under `duplicates`; an unusable one is listed under `rejected` with the reason in `rejected_why` |
+| POST | `/upload` | Upload PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx), CSV or text (.txt, .md) files, any count. Non-PDFs are turned into a PDF. A file identical to one already in the project is skipped and listed under `duplicates`; an unusable one is listed under `rejected` with the reason in `rejected_why` |
 | GET | `/jobs/{job_id}` | Upload + indexing progress |
 | POST | `/query` | Ask a question (streaming SSE). Optional `doc_ids` limits the search to those documents |
 | GET | `/documents` | List indexed PDFs in a project |
@@ -1313,7 +1335,7 @@ DocuMind/
 | GET | `/insights` | Get proactive insights |
 | POST | `/contradictions/run`, `/gaps/run`, `/questions/run`, `/insights/run` | Recompute that feature now (otherwise the cached result is returned) |
 | POST | `/brief` | 3-sentence summary of the whole collection |
-| GET | `/chats?project_id=` | Saved chats of a project, most recent first |
+| GET | `/chats?project_id=` | Saved chats of a project, most recent first. With `&q=words`: only the chats containing every word, each with the matching part (`match`) |
 | GET | `/chats/{session_id}` | One saved chat with its answers, sources and confidence |
 | DELETE | `/chats/{session_id}` | Delete a saved chat |
 | GET | `/projects` | Every project with documents or chats, with counts, most recently used first |
@@ -1512,6 +1534,11 @@ http://localhost:8501
 docker compose up --build
 ```
 
+Your `.env` (with the GROQ key) is **not** copied into the images: `.dockerignore` keeps it out,
+and `docker-compose.yml` passes it to the containers when they start (`env_file`). So an image
+can be shared without the key. After changing `.env`, run
+`docker compose up -d --force-recreate backend worker frontend`.
+
 First run downloads models (~500 MB) — takes 3-5 minutes.
 
 #### Open in Browser
@@ -1687,6 +1714,9 @@ the ✅ / ❌ next to each commit on GitHub. It can also be started by hand from
 - **Chat history starts with this version.** Every finished answer is saved under "Past chats"
   (per project) and the open chat is kept in the address bar (`?chat=...`), so a refresh reopens
   it. Conversations from before this version, and answers that failed, are not saved.
+  **🔍 Search past chats** above the list finds the chats that contain every word typed (in the
+  title, a question or an answer, any case) and shows the matching part under each
+  (`GET /chats?project_id=...&q=...`).
 
 - **Duplicate detection is exact.** Only a byte-identical file is recognised (any file name). The
   same document re-exported or re-saved gives different bytes and is treated as new. Copies that

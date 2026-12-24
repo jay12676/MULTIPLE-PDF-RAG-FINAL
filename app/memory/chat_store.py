@@ -84,6 +84,67 @@ def list_chats(project_id: str, limit: int = 50) -> List[dict]:
         db.close()
 
 
+SNIPPET_CHARS = 110
+MAX_SEARCH_WORDS = 6
+
+
+def _like(word: str) -> str:
+    """A LIKE pattern that finds the word as typed (% and _ in it are not wildcards)."""
+    return "%" + word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def snippet(text: str, words: List[str], size: int = SNIPPET_CHARS) -> str:
+    """The part of a message around the first searched word, on one line."""
+    flat = re.sub(r"\s+", " ", text or "").strip()
+    low = flat.lower()
+    at = min((i for i in (low.find(w) for w in words) if i >= 0), default=0)
+    start = max(0, at - size // 3)
+    end = min(len(flat), start + size)
+    start = max(0, min(start, end - size))
+    piece = flat[start:end].strip()
+    return ("…" if start > 0 else "") + piece + ("…" if end < len(flat) else "")
+
+
+def search_chats(project_id: str, query: str, limit: int = 30) -> List[dict]:
+    """
+    The project's chats that contain every word of `query` (in the title, a question or an
+    answer; case does not matter), most recently used first, each with the matching part.
+    """
+    words = [w for w in re.sub(r"\s+", " ", (query or "").lower()).strip().split(" ") if w][:MAX_SEARCH_WORDS]
+    if not words:
+        return []
+    db = SessionLocal()
+    try:
+        found = None
+        for w in words:
+            pattern = _like(w)
+            in_title = {sid for (sid,) in db.query(models.ChatSession.session_id).filter(
+                models.ChatSession.project_id == project_id,
+                func.lower(models.ChatSession.title).like(pattern, escape="\\"))}
+            in_messages = {sid for (sid,) in db.query(models.ChatMessage.session_id)
+                           .join(models.ChatSession, models.ChatSession.session_id == models.ChatMessage.session_id)
+                           .filter(models.ChatSession.project_id == project_id,
+                                   func.lower(models.ChatMessage.content).like(pattern, escape="\\"))}
+            hits = in_title | in_messages
+            found = hits if found is None else found & hits
+            if not found:
+                return []
+        chats = {c["session_id"]: c for c in list_chats(project_id, limit=10_000) if c["session_id"] in found}
+        out = []
+        for sid, chat in chats.items():
+            if len(out) >= limit:
+                break
+            first = (db.query(models.ChatMessage)
+                     .filter(models.ChatMessage.session_id == sid,
+                             func.lower(models.ChatMessage.content).like(_like(words[0]), escape="\\"))
+                     .order_by(models.ChatMessage.position).first())
+            chat["match"] = snippet(first.content if first else chat["title"], words)
+            out.append(chat)
+        return out
+    finally:
+        db.close()
+
+
 def _message(m: "models.ChatMessage") -> dict:
     out = {"role": m.role, "content": m.content}
     if m.role == "assistant":
