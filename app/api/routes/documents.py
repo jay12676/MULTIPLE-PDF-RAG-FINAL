@@ -11,6 +11,20 @@ from app.storage.locks import project_lock
 
 router = APIRouter()
 
+# A tables & charts reading normally takes minutes (the image model reads a few pictures a
+# minute). Running longer than this, it probably stopped (e.g. the worker restarted).
+VISUALS_STUCK_MINUTES = 30
+
+
+def visuals_stuck(visuals, started, now=None) -> bool:
+    """Has this reading been "running" far longer than normal? (no start time = from before
+    start times were kept, so it can only be judged stuck)."""
+    if visuals != "running":
+        return False
+    if started is None:
+        return True
+    return ((now or datetime.utcnow()) - started).total_seconds() > VISUALS_STUCK_MINUTES * 60
+
 
 @router.get("/documents/guide")
 def get_source_guide(doc_id: str):
@@ -89,6 +103,7 @@ def list_documents(project_id: str):
                 "content_hash": d.content_hash,
                 "visuals":      d.visuals,          # None (not read yet) | running | done
                 "visuals_weak": weak.get(d.doc_id, 0),  # figures with no proper description yet
+                "visuals_stuck": visuals_stuck(d.visuals, d.visuals_started),  # offer "Try again"?
                 "duplicate_of": _copy_of(d),
             }
             for d in docs
@@ -215,6 +230,7 @@ def read_document_visuals(doc_id: str, redo: bool = False):
         if doc.visuals == "done" and not redo:
             return {"status": "done", "doc_id": doc_id}
         doc.visuals = "running"
+        doc.visuals_started = datetime.utcnow()
         db.commit()
         try:
             task = read_visuals_task.delay(doc_id, redo)

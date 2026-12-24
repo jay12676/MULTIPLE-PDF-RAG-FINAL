@@ -426,6 +426,22 @@ Measured with the free search check on the 2 Wazuh PDFs (9 test questions):
 The 5-PDF project stayed at 100% on every score. ("First result" stays below 100% because the
 two Wazuh PDFs are two versions of one document: the twin page in the other PDF often comes first.)
 
+### Questions about a page or slide
+
+Search finds passages by meaning, and "page 20" means nothing to it: *"What does the chart on
+page 5 show?"* could miss page 5. Now a question that names a page or slide (`page 20`, `p. 14`,
+`slide 12`, `pages 3-5`, `pages 3 and 7`) puts that page's own passages first, text, tables and
+charts, best first (at most 4 of the 6 evidence slots), with the best of the normal search behind
+them (`pages_in_question` in `app/reasoning/nodes/retriever_node.py`). It stays inside the PDFs
+ticked in "Use these PDFs". More than 5 pages ("pages 1-300") is not treated as a page question.
+
+Checked on the LPCMCI slides: *"What does the chart on page 5 show?"* now describes the slide's
+globe-and-three-time-series diagram, citing page 5 twice, with 85% confidence.
+
+Slides, and many PDFs, never write "Figure 3" (LPCMCI has no figure numbers at all), so
+*"What does figure 3 say?"* cannot be answered. The "not in your PDFs" warning then says so and
+suggests asking about the page instead.
+
 ### Tables and charts are read, not lost
 
 Plain text extraction turns a table into a stream of cell values and a chart into a few axis
@@ -462,6 +478,11 @@ Cost and limits:
   each document with weak charts the sidebar shows *"⏳ The image model has used up its daily
   requests (N min ago)… try Describe them properly again tomorrow."* The notice goes away as
   soon as the model describes a picture again, or by itself after 12 hours.
+- **The sidebar updates by itself.** While a reading runs, the sidebar checks every 5 seconds and
+  redraws once when it finishes (it used to keep saying "Reading…" until the next click).
+  **↻ Try again** appears only when a reading has run for over 30 minutes and probably stopped
+  (`visuals_started`, `visuals_stuck` in the document list); during a normal reading it looked
+  like an error.
 
 Measured on the internship deck: 2 tables and 9 slide visuals, all 9 described by the model,
 in 143 s. The table on slide 9 became a 5-row, 3-column Markdown table.
@@ -1134,8 +1155,8 @@ DocuMind/
 │   ├── test_projects.py              # 2 tests: the project list (counts, newest first)
 │   ├── test_chat_history.py          # 12 tests: saving, reopening, continuing and deleting chats
 │   ├── test_answer_check.py          # 28 tests: confidence = how well the PDFs back the answer
-│   ├── test_doc_scope.py             # 24 tests: ask-about-chosen-documents + duplicate uploads
-│   ├── test_scope_frontend.py        # 16 tests: duplicate notice, picker labels, confidence line, not-found warning, chat and project labels, citation style, name rule, requests
+│   ├── test_doc_scope.py             # 29 tests: ask-about-chosen-documents, questions about a page, duplicate uploads
+│   ├── test_scope_frontend.py        # 17 tests: duplicate notice, picker labels, confidence line, not-found warning, chat and project labels, citation style, name rule, requests
 │   ├── test_index_reliability.py     # 18 tests: index consistency + keyword tokenizer
 │   ├── test_answer_format.py         # 40 tests: how answers are rendered in the chat (lists, tables, maths)
 │   ├── test_doc_year.py              # 17 tests: how a document's year is detected
@@ -1146,7 +1167,7 @@ DocuMind/
 │   ├── test_followup.py              # 23 tests: rewriting follow-up questions for search
 │   ├── test_contradiction_reliability.py  # 52 tests: rate limits, shortlist, reviewer vote, safe saving, status
 │   ├── test_page_view.py             # 18 tests: finding and highlighting the cited sentence, the page-image endpoints
-│   ├── test_visuals.py               # 30 tests: tables -> Markdown, finding figures, image model / OCR fallback, reading again keeps good descriptions, daily-limit notice
+│   ├── test_visuals.py               # 32 tests: tables -> Markdown, finding figures, image model / OCR fallback, reading again keeps good descriptions, daily-limit notice, "Try again" only when stuck
 │   ├── test_evaluation.py            # 18 tests: scoring, creating questions, runs, limits, endpoints
 │   ├── test_quality_frontend.py      # 10 tests: page-view captions, badges, the report table, requests
 │   ├── test_ragas_eval.py            # 18 tests: RAGAS scores, picking questions, alerts (complete runs only), cleaned answers, timetable, endpoints

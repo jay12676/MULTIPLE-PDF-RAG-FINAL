@@ -358,7 +358,10 @@ def project_label(project_id: str, info=None) -> str:
     return " · ".join(parts)
 
 
-def not_found_notice(detail, scope=None) -> str:
+_FIGURE_REF = re.compile(r"\b(?:fig(?:ure)?s?|tables?)\.?\s*\d+", re.IGNORECASE)
+
+
+def not_found_notice(detail, scope=None, question: str = "") -> str:
     """Warning shown above an answer the PDFs do not back ('' when the answer is supported)."""
     if not detail or detail.get("verdict") != "not_found":
         return ""
@@ -368,6 +371,10 @@ def not_found_notice(detail, scope=None) -> str:
     if names:
         text += (f" You asked only {', '.join(short_name(n, 30) for n in names)}: tick all PDFs in "
                  f"\"Use these PDFs\" and ask again to search everything.")
+    if _FIGURE_REF.search(question or ""):
+        # Slides (and many PDFs) have no "Figure 3" in them; a page number always works.
+        text += (" Many PDFs, and slides, do not number their figures, so ask about the page "
+                 "instead, e.g. \"What does the chart on page 5 show?\"")
     return text
 
 

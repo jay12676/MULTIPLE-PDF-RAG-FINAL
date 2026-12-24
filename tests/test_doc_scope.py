@@ -193,6 +193,70 @@ class RetrieverTests(unittest.TestCase):
         self.assertNotIn("chose to ask", without)
 
 
+class PageQuestionTests(_DbCase):
+    """'What does the chart on page 3 show?': that page's own passages come first."""
+
+    def _doc_with_pages(self, name, pages, project=None):
+        db = self.SessionLocal()
+        d = self.models.Document(doc_id=str(uuid.uuid4()), project_id=project or self.pid,
+                                 filename=name, status="indexed")
+        db.add(d); db.flush()
+        ids = {}
+        for p in pages:
+            c = self.models.Chunk(chunk_id=str(uuid.uuid4()), doc_id=d.doc_id, project_id=d.project_id,
+                                  page_number=p, level=3, word_count=40, section="main",
+                                  text=f"{name} page {p}: a bar chart of yearly rainfall in three regions, "
+                                       f"with the totals for each decade shown as bars. " * 2)
+            db.add(c); ids[p] = c.chunk_id
+        db.commit(); doc_id = d.doc_id; db.close()
+        return doc_id, ids
+
+    def _ask(self, question, doc_ids=(), found=()):
+        from app.reasoning.nodes import retriever_node as rn
+        with mock.patch.object(rn, "_retrieve_for_subq", return_value=list(found)):
+            return rn.retriever_node({"project_id": self.pid, "sub_questions": [question],
+                                      "doc_ids": list(doc_ids), "standalone_query": question})
+
+    def test_page_numbers_in_a_question(self):
+        from app.reasoning.nodes.retriever_node import pages_in_question
+        cases = {"What does the chart on page 20 show?": [20], "Explain slide 12": [12],
+                 "see pages 3-5": [3, 4, 5], "pages 3 and 7": [3, 7], "the table on p. 14": [14],
+                 "Page 2 of the paper": [2], "pages 1-300": [], "What does figure 3 say?": [],
+                 "What is the page rank algorithm?": [], "": []}
+        for q, want in cases.items():
+            with self.subTest(q=q):
+                self.assertEqual(pages_in_question(q), want)
+
+    def test_named_page_comes_first(self):
+        from app.retrieval.context_assembler import assemble_context
+        doc, ids = self._doc_with_pages("deck.pdf", [1, 2, 3])
+        found = assemble_context([(ids[1], 1.0), (ids[2], 0.9)])       # search alone: pages 1, 2
+        out = self._ask("What does the chart on page 3 show?", [doc], found)
+        pages = [c.page_number for c in out["retrieved_chunks"]]
+        self.assertEqual(pages[0], 3)
+        self.assertEqual(sorted(pages), [1, 2, 3])                       # the rest is kept behind it
+
+    def test_only_inside_the_chosen_pdfs(self):
+        chosen, _ = self._doc_with_pages("chosen.pdf", [3])
+        self._doc_with_pages("other.pdf", [3])
+        out = self._ask("Explain slide 3", [chosen])
+        self.assertEqual([c.filename for c in out["retrieved_chunks"]], ["chosen.pdf"])
+
+    def test_no_page_named_leaves_search_alone(self):
+        from app.retrieval.context_assembler import assemble_context
+        doc, ids = self._doc_with_pages("deck.pdf", [1, 2, 3])
+        found = assemble_context([(ids[1], 1.0)])
+        out = self._ask("What does the rainfall chart show?", [doc], found)
+        self.assertEqual([c.page_number for c in out["retrieved_chunks"]], [1])
+
+    def test_page_without_passages_changes_nothing(self):
+        from app.retrieval.context_assembler import assemble_context
+        doc, ids = self._doc_with_pages("deck.pdf", [1, 2])
+        found = assemble_context([(ids[2], 1.0)])
+        out = self._ask("What is on page 20?", [doc], found)             # e.g. a title-only slide
+        self.assertEqual([c.page_number for c in out["retrieved_chunks"]], [2])
+
+
 class UploadDedupeTests(_DbCase):
     def setUp(self):
         super().setUp()

@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+from datetime import datetime
 
 import numpy as np
 
@@ -144,6 +145,7 @@ def ingest_pdf(self, doc_id: str, pdf_path: str, project_id: str):
                 doc.headings = "done"                # chunks carry their headings already
                 # tables & figures are read next, in the background (read_visuals)
                 doc.visuals = "running"
+                doc.visuals_started = datetime.utcnow()
                 db.commit()
             except Exception:
                 db.rollback()

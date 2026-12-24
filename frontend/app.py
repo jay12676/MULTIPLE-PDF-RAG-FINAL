@@ -487,6 +487,19 @@ def _upload_progress():
         st.rerun()
 
 
+@st.fragment(run_every=5)
+def _visuals_watch(project_id: str, reading: tuple):
+    """Every 5 s: has any of these tables & charts readings finished? Then redraw the page once."""
+    try:
+        docs = api.get_documents(project_id)
+    except Exception:
+        return
+    still = tuple(sorted(d["doc_id"] for d in docs if d.get("visuals") == "running"))
+    if still != reading:
+        _get_docs.clear()
+        st.rerun()
+
+
 with st.sidebar:
     # Logo + status — single row, no columns to avoid wrapping
     online = _is_online()
@@ -612,6 +625,13 @@ with st.sidebar:
     if st.session_state["upload_jobs"]:
         _upload_progress()
 
+    # A tables & charts reading runs for minutes after the upload is done: watch it, so the
+    # document list updates by itself when it finishes (it used to say "Reading…" until a click).
+    _reading = sorted(d["doc_id"] for d in _get_docs(st.session_state["project_id"])
+                      if d.get("visuals") == "running")
+    if _reading:
+        _visuals_watch(st.session_state["project_id"], tuple(_reading))
+
     if st.session_state["failed_uploads"]:
         for f in st.session_state["failed_uploads"]:
             st.error(f"✗ {f['filename']}: {f['error']}")
@@ -694,11 +714,16 @@ with st.sidebar:
                                     st.rerun()
                     elif doc.get("visuals") == "running":
                         st.caption("📊 Reading tables and charts… a few minutes (the image model "
-                                   "reads only a few pictures a minute). The text is searchable already.")
+                                   "reads only a few pictures a minute). The text is searchable already, "
+                                   "and this updates by itself when it is done.")
                         if _vision_note:
                             st.caption(_vision_note)
-                        if st.button("↻ Try again", key=f"vis_redo_{doc['doc_id']}",
-                                     help="Only if this has been stuck for a long time (e.g. after a restart)."):
+                        # Only when it has run far longer than normal (e.g. the worker restarted):
+                        # shown during a normal reading, it looked like an error.
+                        if doc.get("visuals_stuck") and st.button(
+                                "↻ Try again", key=f"vis_redo_{doc['doc_id']}",
+                                help="This reading has taken much longer than normal, so it probably "
+                                     "stopped (e.g. after a restart). Starts it again; nothing is lost."):
                             res = api.read_visuals(doc["doc_id"], redo=True)
                             if res.get("error"):
                                 st.error(f"Could not start: {res['error']}")
@@ -889,8 +914,10 @@ with tab_chat:
                 # ── Assistant reply ───────────────────────────────────────────
                 else:
                     clean_text = format_answer(msg["content"])
+                    _asked = (st.session_state["messages"][idx - 1].get("content", "")
+                              if idx > 0 and st.session_state["messages"][idx - 1]["role"] == "user" else "")
                     _missing = not_found_notice((msg.get("meta") or {}).get("confidence_detail"),
-                                                msg.get("scope"))
+                                                msg.get("scope"), _asked)
                     if _missing:
                         st.markdown(
                             f'<div style="background:#1A1000;border:1px solid #7C4A00;'

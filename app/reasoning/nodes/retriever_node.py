@@ -13,6 +13,49 @@ from app.ingestion.chunker import search_text
 
 logger = logging.getLogger(__name__)
 
+# "page 20", "p. 5", "slide 12", "pages 3 and 4", "pages 3-5": the user names where to look.
+_PAGE_REF = re.compile(
+    r"\b(?:pages?|pp?\.|pg\.?|slides?)\s*(\d{1,4})"
+    r"(?:\s*(-|–|to|and|&|,)\s*(\d{1,4}))?",
+    re.IGNORECASE,
+)
+MAX_ASKED_PAGES = 5      # "pages 1-300" is not a page question
+PAGE_SLOTS      = 4      # of the 6 evidence slots, at most this many go to the named pages
+
+
+def pages_in_question(question: str) -> List[int]:
+    """The page (or slide) numbers a question names, in order; [] when it names none."""
+    pages: List[int] = []
+    for m in _PAGE_REF.finditer(question or ""):
+        first, sep, second = int(m.group(1)), (m.group(2) or "").lower(), m.group(3)
+        if second is None:
+            span = [first]
+        elif sep in ("-", "–", "to") and first <= int(second):
+            span = list(range(first, int(second) + 1))     # "pages 3-5"
+        else:
+            span = [first, int(second)]                     # "pages 3 and 7"
+        for n in span:
+            if n > 0 and n not in pages:
+                pages.append(n)
+    return pages if len(pages) <= MAX_ASKED_PAGES else []
+
+
+def _page_chunks(project_id: str, pages: List[int], allowed: Optional[Set[str]]) -> List[RetrievedChunk]:
+    """Every passage (text, table, figure) on the named pages, inside the chosen PDFs."""
+    from app.storage.db import SessionLocal
+    from app.storage import models
+    db = SessionLocal()
+    try:
+        ids = [cid for (cid,) in db.query(models.Chunk.chunk_id)
+               .filter(models.Chunk.project_id == project_id,
+                       models.Chunk.page_number.in_(pages),
+                       models.Chunk.level == 3).all()]
+    finally:
+        db.close()
+    if allowed is not None:
+        ids = [cid for cid in ids if cid in allowed]
+    return assemble_context([(cid, 0.0) for cid in ids])
+
 
 def _text_key(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip().lower()
@@ -95,6 +138,28 @@ def retriever_node(state: QAState) -> QAState:
 
     ranked = sorted(seen.values(), key=lambda c: c.score, reverse=True)
     final_chunks = _dedupe_by_text(ranked)[:6]
+
+    # The question names a page or slide ("what does the chart on page 20 show?"): search finds
+    # passages by meaning, and "page 20" means nothing to it, so put that page's own passages
+    # (best first) in front, and keep the best of the normal search behind them.
+    question = state.get("standalone_query") or state.get("user_query") or ""
+    pages = pages_in_question(question)
+    if pages:
+        try:
+            on_page = _dedupe_by_text(_page_chunks(project_id, pages, allowed))
+            if on_page:
+                scores = dict(reranker.rerank(
+                    question, [(c.chunk_id, search_text(c.text, c.section)) for c in on_page],
+                    top_k=len(on_page)))
+                for c in on_page:
+                    c.score = scores.get(c.chunk_id, c.score)
+                on_page.sort(key=lambda c: c.score, reverse=True)
+                picked = on_page[:PAGE_SLOTS]
+                rest = [c for c in _dedupe_by_text(ranked)
+                        if c.chunk_id not in {p.chunk_id for p in picked}]
+                final_chunks = _dedupe_by_text(picked + rest)[:6]
+        except Exception as e:                    # never lose the normal answer over this
+            logger.warning(f"Page lookup failed: {e}")
 
     logger.info(
         f"Retrieved {len(final_chunks)} unique chunks "

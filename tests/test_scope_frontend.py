@@ -152,6 +152,15 @@ class NotFoundNoticeTests(unittest.TestCase):
         self.assertIn("a.pdf, b.pdf", scoped)
         self.assertIn("Use these PDFs", scoped)
 
+    def test_figure_number_question_suggests_the_page(self):
+        from formatting import not_found_notice
+        nf = {"verdict": "not_found"}
+        for q in ("What does figure 3 say?", "Explain Fig. 2", "what is in table 4"):
+            with self.subTest(q=q):
+                self.assertIn("page 5", not_found_notice(nf, None, q))
+        self.assertNotIn("page 5", not_found_notice(nf, None, "What is LPCMCI?"))
+        self.assertEqual(not_found_notice({"verdict": "supported"}, None, "figure 3"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -405,6 +405,36 @@ class ReadAgainJobTests(unittest.TestCase):
         from app.main import app
         docs = TestClient(app).get("/documents", params={"project_id": self.pid}).json()
         self.assertEqual(docs[0]["visuals_weak"], 1)
+        self.assertFalse(docs[0]["visuals_stuck"])
+
+    def test_starting_a_reading_records_when(self):
+        """So the UI can offer "Try again" only when a reading has run far longer than normal."""
+        from datetime import datetime
+        from fastapi.testclient import TestClient
+        from app.main import app
+        from app.workers import tasks
+        with mock.patch.object(tasks.read_visuals_task, "delay", return_value=mock.Mock(id="job")):
+            r = TestClient(app).post(f"/documents/{self.doc_id}/visuals", params={"redo": "true"})
+        self.assertEqual(r.json()["status"], "queued")
+        db = self.SessionLocal()
+        doc = db.query(self.models.Document).filter_by(doc_id=self.doc_id).first()
+        self.assertEqual(doc.visuals, "running")
+        self.assertLess((datetime.utcnow() - doc.visuals_started).total_seconds(), 60)
+        db.close()
+        docs = TestClient(app).get("/documents", params={"project_id": self.pid}).json()
+        self.assertFalse(docs[0]["visuals_stuck"])                     # just started: no "Try again"
+
+
+class StuckTests(unittest.TestCase):
+    def test_only_a_long_running_reading_is_stuck(self):
+        from datetime import datetime, timedelta
+        from app.api.routes.documents import VISUALS_STUCK_MINUTES, visuals_stuck
+        now = datetime(2026, 1, 1, 12, 0)
+        self.assertFalse(visuals_stuck("running", now - timedelta(minutes=10), now))
+        self.assertTrue(visuals_stuck("running", now - timedelta(minutes=VISUALS_STUCK_MINUTES + 1), now))
+        self.assertTrue(visuals_stuck("running", None, now))           # started before times were kept
+        self.assertFalse(visuals_stuck("done", now - timedelta(days=3), now))
+        self.assertFalse(visuals_stuck(None, None, now))
 
 
 if __name__ == "__main__":

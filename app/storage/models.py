@@ -33,6 +33,9 @@ class Document(Base):
     # Tables and figures read into chunks of their own? NULL = not yet (older upload),
     # "done" = yes. Older uploads can be read later from the sidebar ("Read tables & charts").
     visuals      = Column(String)
+    # When the tables & charts reading last started (UTC): the UI offers "Try again" only
+    # when a reading has run far longer than normal (VISUALS_STUCK_MINUTES), i.e. looks stuck.
+    visuals_started = Column(DateTime)
     # Chunks know the heading they fall under (search reads it)? NULL = indexed before
     # this; upgraded once in the background by add_section_headings, then "done".
     headings     = Column(String)
