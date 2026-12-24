@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     # Empty VISION_MODEL = no AI for figures (their text is read with OCR instead).
     VISION_MODEL: str = "qwen/qwen3.8-27b"
     MAX_VISION_FIGURES: int = 30     # image-model calls per document at most (largest figures first)
+    AUTO_IMPROVE_CHARTS: bool = True # every night, describe weak charts properly (no clicking needed)
     MAX_FIGURES: int = 80            # figures kept per document (the rest of them: OCR text only)
 
     # Internal quality checks (app/evaluation), never shown to users.

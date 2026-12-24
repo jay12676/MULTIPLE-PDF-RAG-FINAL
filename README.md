@@ -502,10 +502,16 @@ Cost and limits:
   really describes the chart. If the model is still busy, the old chunk stays as it was, so a
   second reading can never make a document worse. New tables or figures found on the way are
   added, and the indexes are rebuilt once. The document list reports this as `visuals_weak`.
+- **Weak charts are fixed by themselves every night.** At 02:30 India time (21:00 UTC) the
+  worker's timetable runs `improve_weak_charts`: it does the same safe "Describe them properly"
+  for every document that still has weak charts, fewest first, up to 30 charts a document. It
+  stops as soon as the image model says its day is used up and goes on the next night, until
+  every chart is described, so nobody has to click anything. `AUTO_IMPROVE_CHARTS=false` turns
+  it off. The button still works for doing it right away.
 - **The sidebar says when the image model's day is used up.** The worker records it in Redis
   (`vision:daily_limit_at`) and `GET /ai/status` reports it as `vision.daily_limit`, so under
   each document with weak charts the sidebar shows *"⏳ The image model has used up its daily
-  requests (N min ago)… try Describe them properly again tomorrow."* The notice goes away as
+  requests (N min ago)… they are described properly by themselves the next night."* The notice goes away as
   soon as the model describes a picture again, or by itself after 12 hours.
 - **The sidebar updates by itself.** While a reading runs, the sidebar checks every 5 seconds and
   redraws once when it finishes (it used to keep saying "Reading…" until the next click).
@@ -593,6 +599,7 @@ recall 1.00, answer relevancy 0.70 (one answer 1.00, one 0.39; see Known Limitat
 | Every night, 02:00 India time (20:30 UTC) | Search check of every project that has test questions | none |
 | 5 minutes after PDFs are uploaded (once per burst) | Search check: did the new PDFs make search worse for the old questions? | none |
 | Every Sunday, 03:00 India time | RAGAS check (5 questions a project) | ~20 main + ~60 judge |
+| Every night, 02:30 India time (21:00 UTC) | Weak charts described properly (`AUTO_IMPROVE_CHARTS`) | image model, until its daily limit |
 
 **Warnings only when something gets worse:** a score that drops by 10 points or more since
 the previous run is written to the worker log and to `data/eval/alerts.log`. Only **complete**
@@ -1200,7 +1207,7 @@ DocuMind/
 │   ├── test_followup.py              # 23 tests: rewriting follow-up questions for search
 │   ├── test_contradiction_reliability.py  # 52 tests: rate limits, shortlist, reviewer vote, safe saving, status
 │   ├── test_page_view.py             # 18 tests: finding and highlighting the cited sentence, the page-image endpoints
-│   ├── test_visuals.py               # 32 tests: tables -> Markdown, finding figures, image model / OCR fallback, reading again keeps good descriptions, daily-limit notice, "Try again" only when stuck
+│   ├── test_visuals.py               # 41 tests: tables -> Markdown, finding figures, image model / OCR fallback, reading again keeps good descriptions, daily-limit notice, "Try again" only when stuck, nightly fixing of weak charts
 │   ├── test_evaluation.py            # 18 tests: scoring, creating questions, runs, limits, endpoints
 │   ├── test_quality_frontend.py      # 10 tests: page-view captions, badges, the report table, requests
 │   ├── test_ragas_eval.py            # 18 tests: RAGAS scores, picking questions, alerts (complete runs only), cleaned answers, timetable, endpoints

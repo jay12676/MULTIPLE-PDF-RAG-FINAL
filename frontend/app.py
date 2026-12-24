@@ -35,7 +35,7 @@ def _vision_limit_note() -> str:
         since = (f" (about {minutes // 60} hour{'s' if minutes >= 120 else ''} ago)" if minutes >= 60
                  else f" ({minutes} min ago)")
     return (f"⏳ The image model has used up its daily requests{since}. Charts read now get only "
-            "their text, so try **Describe them properly** again tomorrow.")
+            "their text; they are described properly by themselves the next night.")
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -703,7 +703,8 @@ with st.sidebar:
                             st.caption("📊 Tables and charts are read too.")
                         else:
                             st.caption(f"📊 Tables and charts are read too, but {_weak} chart(s) have only "
-                                       "their text read (the image model was busy).")
+                                       "their text read (the image model was busy). They are described "
+                                       "properly by themselves every night; the button does it now.")
                             if _vision_note:
                                 st.caption(_vision_note)
                             if st.button("✨ Describe them properly", key=f"vis_improve_{doc['doc_id']}",

@@ -312,8 +312,8 @@ class ReadAgainTests(unittest.TestCase):
         self.assertEqual([t.text for t in new_tables], ["| new |"])
 
 
-class ReadAgainJobTests(unittest.TestCase):
-    """The whole job on a real PDF, a real database and real indexes (the image model is faked)."""
+class _ChartDocument(unittest.TestCase):
+    """A real PDF with one chart, a real database and real indexes; the chart is stored weak."""
 
     def setUp(self):
         import uuid
@@ -359,6 +359,11 @@ class ReadAgainJobTests(unittest.TestCase):
         rows = db.query(self.models.Chunk).filter_by(doc_id=self.doc_id, section="figure").all()
         db.close()
         return rows
+
+
+
+class ReadAgainJobTests(_ChartDocument):
+    """The whole job on a real PDF, a real database and real indexes (the image model is faked)."""
 
     def _read_again(self, source, text):
         from app.workers import tasks
@@ -423,6 +428,89 @@ class ReadAgainJobTests(unittest.TestCase):
         db.close()
         docs = TestClient(app).get("/documents", params={"project_id": self.pid}).json()
         self.assertFalse(docs[0]["visuals_stuck"])                     # just started: no "Try again"
+
+
+class NightlyChartTests(_ChartDocument):
+    """The nightly job that describes weak charts properly, so nobody has to click the button."""
+
+    def _nightly(self, source="vision", text="A bar chart: the third region is highest at 200.",
+                 limit=None, describe=None):
+        from app.workers import tasks
+
+        def fake_describe(task, pdf_path, found, filename):
+            for f in found:
+                f.text, f.source = text, source
+            return found
+
+        with mock.patch.object(tasks, "_describe_visuals", side_effect=describe or fake_describe) as d, \
+             mock.patch("app.ingestion.visuals.vision_limit_status",
+                        return_value=limit or {"daily_limit": False, "since": None}):
+            result = tasks.improve_weak_charts_task(project_ids=[self.pid])
+        return result, d
+
+    def _doc(self):
+        db = self.SessionLocal()
+        doc = db.query(self.models.Document).filter_by(doc_id=self.doc_id).first()
+        db.close()
+        return doc
+
+    def test_finds_documents_with_weak_charts(self):
+        from app.workers.tasks import docs_with_weak_charts
+        db = self.SessionLocal()
+        found = [(d.doc_id, n) for d, n in docs_with_weak_charts(db, [self.pid])]
+        db.close()
+        self.assertEqual(found, [(self.doc_id, 1)])
+
+    def test_weak_chart_is_described_and_the_document_is_done(self):
+        result, _ = self._nightly()
+        self.assertEqual(result["documents"][0]["improved"], 1)
+        self.assertEqual(V.figure_quality(self._figure_chunks()[0].text), "vision")
+        self.assertEqual(self._doc().visuals, "done")
+
+    def test_nothing_to_do_once_every_chart_is_good(self):
+        self._nightly()
+        result, described = self._nightly()
+        self.assertEqual(result["documents"], [])
+        described.assert_not_called()                               # no image-model requests spent
+
+    def test_image_model_still_out_keeps_everything(self):
+        result, _ = self._nightly(source="ocr", text="Text in the figure: 80")
+        self.assertEqual(result["documents"][0]["still_weak"], 1)
+        self.assertEqual([r.chunk_id for r in self._figure_chunks()], [self.old_id])
+        self.assertEqual(self._doc().visuals, "done")
+
+    def test_stops_when_the_daily_limit_is_reached_during_the_run(self):
+        import time
+        result, described = self._nightly(limit={"daily_limit": True, "since": time.time() + 5})
+        described.assert_not_called()
+        self.assertEqual(result["documents"], [])
+
+    def test_an_old_daily_limit_notice_does_not_stop_it(self):
+        """The limit noted yesterday may be over: try anyway (the model says if it is not)."""
+        import time
+        result, _ = self._nightly(limit={"daily_limit": True, "since": time.time() - 3600})
+        self.assertEqual(result["documents"][0]["improved"], 1)
+
+    def test_a_failure_never_leaves_the_document_running(self):
+        def broken(*a, **k):
+            raise RuntimeError("image model exploded")
+        result, _ = self._nightly(describe=broken)
+        self.assertEqual(result["documents"][0]["status"], "failed")
+        self.assertEqual(self._doc().visuals, "done")
+        self.assertEqual([r.chunk_id for r in self._figure_chunks()], [self.old_id])
+
+    def test_a_document_being_read_right_now_is_skipped(self):
+        db = self.SessionLocal()
+        db.query(self.models.Document).filter_by(doc_id=self.doc_id).update({"visuals": "running"})
+        db.commit(); db.close()
+        result, described = self._nightly()
+        self.assertEqual(result["documents"], [])
+        described.assert_not_called()
+
+    def test_it_is_on_the_nightly_timetable(self):
+        from app.workers.celery_app import celery_app
+        jobs = {v["task"] for v in celery_app.conf.beat_schedule.values()}
+        self.assertIn("improve_weak_charts", jobs)
 
 
 class StuckTests(unittest.TestCase):

@@ -37,8 +37,9 @@ celery_app.conf.update(
 
 # ── Internal quality checks on a timetable (run by the worker's built-in beat, -B) ──
 # Times are UTC: 20:30 UTC = 02:00 in India, so the checks run while nobody is chatting.
+_schedule: dict = {}
 if settings.AUTO_QUALITY_CHECKS:
-    celery_app.conf.beat_schedule = {
+    _schedule.update({
         # free (no AI requests): search check of every project that has test questions
         "quality-nightly": {
             "task": "quality_nightly",
@@ -49,4 +50,12 @@ if settings.AUTO_QUALITY_CHECKS:
             "task": "quality_weekly_ragas",
             "schedule": crontab(day_of_week="sat", hour=21, minute=30),
         },
+    })
+# Charts that got only their text (the image model was busy): described properly every night,
+# 21:00 UTC = 02:30 in India, within the image model's daily limit, until all are done.
+if settings.AUTO_IMPROVE_CHARTS:
+    _schedule["improve-weak-charts"] = {
+        "task": "improve_weak_charts",
+        "schedule": crontab(hour=21, minute=0),
     }
+celery_app.conf.beat_schedule = _schedule

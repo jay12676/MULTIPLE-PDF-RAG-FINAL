@@ -611,6 +611,80 @@ def read_visuals_task(self, doc_id: str, redo: bool = False):
         db.close()
 
 
+def docs_with_weak_charts(db, project_ids=None) -> list:
+    """
+    [(document, number of weak charts)] for indexed documents whose tables & figures were read
+    but some charts got only their text (the image model was busy or out of requests).
+    Fewest weak charts first, so the most documents get finished with the requests there are.
+    """
+    from app.ingestion.visuals import figure_quality
+    docs = db.query(models.Document).filter(models.Document.status == "indexed",
+                                            models.Document.visuals == "done")
+    if project_ids is not None:
+        docs = docs.filter(models.Document.project_id.in_(list(project_ids)))
+    docs = {d.doc_id: d for d in docs.all()}
+    if not docs:
+        return []
+    weak: dict = {}
+    for doc_id, text in (db.query(models.Chunk.doc_id, models.Chunk.text)
+                         .filter(models.Chunk.doc_id.in_(list(docs)), models.Chunk.section == "figure").all()):
+        if figure_quality(text or "") != "vision":
+            weak[doc_id] = weak.get(doc_id, 0) + 1
+    return sorted(((docs[i], n) for i, n in weak.items()), key=lambda p: (p[1], p[0].filename or ""))
+
+
+@celery_app.task(name="improve_weak_charts", ignore_result=True)
+def improve_weak_charts_task(project_ids=None) -> dict:
+    """
+    Every night: "Describe them properly" for every document that still has weak charts, so
+    nobody has to click it. Each document is read again the safe way (_improve_visuals: good
+    descriptions are kept, a chart changes only if the image model now describes it), at most
+    MAX_VISION_FIGURES charts per document. It stops as soon as the image model reports its
+    daily limit, and goes on the next night, until every chart is described.
+    """
+    import time
+    from app.ingestion.visuals import vision_limit_status
+    if not settings.VISION_MODEL:
+        return {"status": "skipped", "reason": "no image model"}
+    started = time.time()
+    db = SessionLocal()
+    done: list = []
+    try:
+        todo = docs_with_weak_charts(db, project_ids)
+        if not todo:
+            logger.info("[charts] nightly: every chart is described already")
+            return {"status": "done", "documents": []}
+        logger.info(f"[charts] nightly: {len(todo)} document(s) with weak charts, "
+                    f"{sum(n for _, n in todo)} chart(s) in all")
+        for doc, n in todo:
+            limit = vision_limit_status()
+            if limit["daily_limit"] and (limit["since"] or 0) >= started:
+                logger.info("[charts] nightly: the image model used up its day; the rest goes on tomorrow")
+                break
+            doc_id = doc.doc_id
+            current = db.query(models.Document).filter_by(doc_id=doc_id).first()
+            if current is None or current.visuals != "done":     # deleted, or being read right now
+                continue
+            current.visuals, current.visuals_started = "running", datetime.utcnow()
+            db.commit()
+            try:
+                summary = _improve_visuals(None, db, current)
+            except Exception as e:
+                logger.warning(f"[charts] nightly: {doc.filename} failed, kept as it was: {e}")
+                db.rollback()
+                summary = {"status": "failed", "doc_id": doc_id}
+            finally:
+                again = db.query(models.Document).filter_by(doc_id=doc_id).first()
+                if again is not None and again.visuals == "running":
+                    again.visuals = "done"                         # nothing may stay "running"
+                    db.commit()
+            summary["filename"], summary["weak_before"] = doc.filename, n
+            done.append(summary)
+        return {"status": "done", "documents": done}
+    finally:
+        db.close()
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # QUALITY CHECK (app/evaluation)
 # ════════════════════════════════════════════════════════════════════════════
@@ -896,6 +970,8 @@ def run_ragas_task(self, project_id: str, limit=None):
 
 def _progress(task, percent: int, stage: str):
     """Push a progress update into Redis so GET /jobs/{id} can return it."""
+    if task is None:                     # run by the nightly job: nobody is watching a progress bar
+        return
     task.update_state(
         state="PROGRESS",
         meta={"progress": percent, "stage": stage},
