@@ -9,6 +9,15 @@ from api_client import api
 from formatting import (EVAL_HEADLINE, eval_rows, pct, page_view_caption, source_kind_badge, split_page_tag, chat_label, clean_project_name, confidence_note, not_found_notice, project_label, duplicate_notice, format_answer, scan_notice,
                         scan_summary, scope_caption, scope_labels, short_name, trim_partial,
                         unique_document_count)
+from chat_export import chat_markdown, chat_pdf, export_filename
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _chat_files(messages_json: str, title: str, project: str) -> tuple:
+    """(Markdown text, PDF bytes) of a chat; made again only when the chat changes."""
+    import json
+    messages = json.loads(messages_json)
+    return chat_markdown(messages, title, project), chat_pdf(messages, title, project)
 
 
 @st.cache_data(ttl=8, show_spinner=False)
@@ -904,6 +913,29 @@ with tab_chat:
         </div>
         """, unsafe_allow_html=True)
     else:
+        # ── Download this chat (questions, answers, confidence and sources) ──
+        import json as _json
+        _msgs = st.session_state["messages"]
+        _title = next((m.get("content", "") for m in _msgs if m.get("role") == "user"), "") or "Chat"
+        _title = _title if len(_title) <= 80 else _title[:77] + "…"
+        try:
+            _md, _pdf = _chat_files(_json.dumps(_msgs, default=str), _title, st.session_state["project_id"])
+        except Exception:
+            _md, _pdf = "", b""
+        _sp, _c_md, _c_pdf = st.columns([6, 1.2, 1.2])
+        with _c_md:
+            if _md:
+                st.download_button("⬇ Markdown", _md, file_name=export_filename(_title, "md"),
+                                   mime="text/markdown", key="dl_chat_md", on_click="ignore",
+                                   use_container_width=True,
+                                   help="Download this chat as a Markdown file: every question with its "
+                                        "answer, confidence and sources.")
+        with _c_pdf:
+            if _pdf:
+                st.download_button("⬇ PDF", _pdf, file_name=export_filename(_title, "pdf"),
+                                   mime="application/pdf", key="dl_chat_pdf", on_click="ignore",
+                                   use_container_width=True,
+                                   help="Download this chat as a PDF to send to someone.")
         # short enough that the picker, the messages and the input box fit on one screen
         chat_box = st.container(height=470, border=False)
         with chat_box:

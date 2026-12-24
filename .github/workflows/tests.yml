@@ -63,7 +63,7 @@ jobs:
         run: |
           python -m unittest -v tests.test_answer_format tests.test_stream_client tests.test_doc_year \
             tests.test_doc_sampling tests.test_scope_frontend tests.test_quality_frontend \
-            tests.test_ai_error_client
+            tests.test_ai_error_client tests.test_chat_export
 
       - name: Backend tests
         run: |

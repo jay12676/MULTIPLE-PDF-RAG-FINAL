@@ -90,7 +90,8 @@ _MATH = re.compile(r"\\\((.+?)\\\)|\\\[(.+?)\\\]", re.S)
 _DOLLAR_BLOCK  = re.compile(r"\$\$(.+?)\$\$", re.S)
 _DOLLAR_INLINE = re.compile(r"(?<![\\$\w])\$(?![\s$])([^$\n]{1,120}?)(?<![\s\\])\$(?![\w$])")
 _LOOKS_MATH    = re.compile(r"[\\^_{}=|]|&lt;|&gt;")        # the text is HTML-escaped by now
-_SHORT_TERM    = re.compile(r"[A-Za-z](?:\s*[-+*/,]\s*[A-Za-z0-9]{1,3})*")    # t, t-2, X, x+1, i, j
+# t, t-2, X, x+1, i, j; models often write the minus as a non-breaking hyphen (‑), dash or −
+_SHORT_TERM    = re.compile(r"[A-Za-z](?:\s*[-‐‑–−+*/,]\s*[A-Za-z0-9]{1,3})*")
 
 
 def _is_dollar_math(inner: str) -> bool:

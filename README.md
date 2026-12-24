@@ -1082,6 +1082,12 @@ full upload from about 458 s to 147 s.
   the style the image model uses) render too. Money such as "$5 and $10" is left alone: text between
   dollars counts as math only if it looks like a formula. Anything left over, such as an unmatched `*`,
   is removed.
+- **Download a chat.** Above an open chat, **⬇ Markdown** and **⬇ PDF** save the whole
+  conversation: every question with its answer, confidence, the PDFs it was asked about and its
+  numbered sources (file, page, chart or table). The PDF uses the same rendering as the chat
+  bubble, so lists, tables and formulas look the same, on white paper; its fonts are cut down
+  to the letters used, so a long chat stays small. Made in `frontend/chat_export.py`, in the
+  browser's app, with no extra request to the backend.
 
 ---
 
@@ -1114,6 +1120,7 @@ DocuMind/
 ├── frontend/
 │   ├── app.py                        # the whole Streamlit UI (sidebar + 7 tabs; + Quality with ?dev=1)
 │   ├── formatting.py                 # renders an answer as safe HTML (markdown + LaTeX)
+│   ├── chat_export.py                # a chat as a Markdown file or a PDF (the download buttons)
 │   └── api_client.py                 # every HTTP call to the backend, with timeouts
 │
 ├── app/
@@ -1198,7 +1205,7 @@ DocuMind/
 │   ├── test_doc_scope.py             # 29 tests: ask-about-chosen-documents, questions about a page, duplicate uploads
 │   ├── test_scope_frontend.py        # 17 tests: duplicate notice, picker labels, confidence line, not-found warning, chat and project labels, citation style, name rule, requests
 │   ├── test_index_reliability.py     # 18 tests: index consistency + keyword tokenizer
-│   ├── test_answer_format.py         # 51 tests: how answers are rendered in the chat (lists, tables, maths)
+│   ├── test_answer_format.py         # 52 tests: how answers are rendered in the chat (lists, tables, maths)
 │   ├── test_doc_year.py              # 17 tests: how a document's year is detected
 │   ├── test_streaming.py             # 7 tests: the live /query stream (order, errors, saving)
 │   ├── test_stream_client.py         # 6 tests: the frontend's stream reader
@@ -1215,7 +1222,8 @@ DocuMind/
 │   ├── test_page_numbers.py          # 17 tests: printed page / slide numbers (labels, margins), page-only questions, "slide 10" finds it, upgrade of older uploads
 │   ├── test_section_headings.py      # 12 tests: what is a heading, section labels stop after 4 pages, carried to the next page, upgrade of older uploads, search finds a continued list
 │   ├── test_ai_errors.py             # 16 tests: clear messages when the AI's limit is used up, saved results kept
-│   └── test_ai_error_client.py       # 6 tests: the UI keeps and shows why an AI feature failed
+│   ├── test_ai_error_client.py       # 6 tests: the UI keeps and shows why an AI feature failed
+│   └── test_chat_export.py           # 13 tests: downloading a chat as Markdown or PDF
 │
 ├── data/
 │   ├── uploads/                      # raw PDFs
@@ -1570,7 +1578,7 @@ timeline sampler (13), the picker/duplicate/confidence/chat/project helpers (16)
 page-view / quality-report helpers (10) need nothing but Python, so run them from the project folder:
 
 ```bash
-python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year tests.test_doc_sampling tests.test_scope_frontend tests.test_quality_frontend tests.test_ai_error_client -v
+python -m unittest tests.test_answer_format tests.test_stream_client tests.test_doc_year tests.test_doc_sampling tests.test_scope_frontend tests.test_quality_frontend tests.test_ai_error_client tests.test_chat_export -v
 ```
 
 ### Continuous integration (GitHub Actions)

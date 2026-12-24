@@ -162,6 +162,11 @@ class DollarMathTests(unittest.TestCase):
         self.assertIn("a<sub>i</sub>", out)
         self.assertIn("t-2", vis)
 
+    def test_minus_written_as_a_special_hyphen(self):
+        """The model writes $t‑2$ with a non-breaking hyphen (U+2011) and sometimes an en dash."""
+        for text in ("**$t\u20112$, $t\u20111$, $t$**", "$t\u20132$", "$t\u22122$"):
+            self.assertNotIn("$", _visible(format_answer(text)), ascii(text))
+
     def test_display_dollars(self):
         out = format_answer("Result:\n$$ \\frac{a+b}{2} \\leq \\alpha $$\ndone")
         self.assertNotIn("$", _visible(out))
