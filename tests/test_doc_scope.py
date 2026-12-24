@@ -319,9 +319,9 @@ class UploadDedupeTests(_DbCase):
         self.post([("a.pdf", b"%PDF-one")])
         resp = self.client.post("/upload", data={"project_id": self.pid}, files=[
             ("files", ("a2.pdf", io.BytesIO(b"%PDF-one"), "application/pdf")),
-            ("files", ("n.txt", io.BytesIO(b"hi"), "text/plain"))])
+            ("files", ("n.zip", io.BytesIO(b"PK"), "application/zip"))])
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.json()["rejected"], ["n.txt"])
+        self.assertEqual(resp.json()["rejected"], ["n.zip"])
 
     def test_list_documents_marks_the_copy(self):
         a, _ = self.make_doc("first.pdf", chash="h1")

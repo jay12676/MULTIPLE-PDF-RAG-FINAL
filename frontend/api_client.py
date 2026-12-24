@@ -58,8 +58,9 @@ class APIClient:
     # ── Upload ──────────────────────────────────────────────────────────
 
     def upload_pdfs(self, files: list, project_id: str) -> dict:
+        import mimetypes
         file_tuples = [
-            ("files", (f.name, f.getvalue(), "application/pdf"))
+            ("files", (f.name, f.getvalue(), mimetypes.guess_type(f.name)[0] or "application/octet-stream"))
             for f in files
         ]
         try:

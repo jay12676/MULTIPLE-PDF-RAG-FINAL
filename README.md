@@ -471,6 +471,35 @@ Slides, and many PDFs, never write "Figure 3" (LPCMCI has no figure numbers at a
 *"What does figure 3 say?"* cannot be answered. The "not in your PDFs" warning then says so and
 suggests asking about the page instead.
 
+**Short slides are searchable on their own.** A page became a search passage only with more than
+20 words, so a slide with a title and a few bullets had none: its text sat inside a neighbouring
+section and *"What does slide 3 show?"* could not find it. Now a page's text is kept from 4 words
+when it is the page's only passage (`MIN_PAGE_WORDS` in `app/ingestion/chunker.py`). This applies
+to new uploads.
+
+### Word, PowerPoint and text files
+
+Besides PDFs, the uploader takes **Word (.docx)**, **PowerPoint (.pptx)** and **text (.txt, .md)**
+files. Each is turned into a PDF the moment it arrives (`app/ingestion/convert.py`, with
+python-docx and python-pptx, no AI), so everything after that, search, citations, page view,
+tables and charts, page and slide questions, works exactly as for a PDF:
+
+| File | What the PDF keeps |
+|---|---|
+| Word | headings, paragraphs (bold and italic), bullet lists, tables and pictures, in order |
+| PowerPoint | **one page per slide** with the slide number in the corner, so "slide 7" is page 7: title, text with bullet levels, tables, pictures, the data of charts as a table (so the numbers are searchable) and the speaker notes. A crowded slide is shrunk to fit its page |
+| Text | the text, paragraph by paragraph (UTF-8, else Windows-1252) |
+
+The type is decided from the file name and its first bytes, not from what the browser says. The
+same file uploaded twice is still a duplicate (its original bytes are compared). A file that
+cannot be used is listed with the reason, for example *"old .doc format: save it as .docx and
+upload that"* or *"could not read this .docx file"*. Checked live: a 4-slide deck answered *"What
+does slide 3 show?"* with the chart's numbers, citing slide 3 (81%), and a Word report answered
+*"By how much did sales grow?"* with "12 percent" (84%).
+
+Not covered: old binary .doc / .ppt files, Excel, and the exact look of a slide (positions,
+colours and drawn shapes are not kept, only their content).
+
 ### Tables and charts are read, not lost
 
 Plain text extraction turns a table into a stream of cell values and a chart into a few axis
@@ -773,7 +802,8 @@ TAB 5 — INSIGHTS
 ```
 PDF received by FastAPI
         │
-        ├─ Validate: must be application/pdf
+        ├─ Validate: a PDF (name and first bytes), or .docx / .pptx / .txt / .md
+        ├─ Word / PowerPoint / text: turned into a PDF (app/ingestion/convert.py)
         ├─ Validate: can be opened by PyMuPDF (not corrupted)
         ├─ Fingerprint the bytes (SHA-256): already in this project? → skip, report under "duplicates"
         ├─ Assign document_id (UUID)
@@ -1128,7 +1158,7 @@ DocuMind/
 │   ├── config.py                     # settings loaded from .env
 │   │
 │   ├── api/routes/
-│   │   ├── upload.py                 # POST /upload — PDF only, skips identical files
+│   │   ├── upload.py                 # POST /upload — PDF, Word, PowerPoint, text; skips identical files
 │   │   ├── query.py                  # POST /query — SSE answer (optional doc_ids)
 │   │   ├── documents.py              # GET /documents, DELETE /documents/{doc_id}
 │   │   ├── jobs.py                   # GET /jobs/{job_id}
@@ -1147,6 +1177,7 @@ DocuMind/
 │   │   ├── chunker.py                # levels 1-3 (level 4 implemented, not run) + table/figure chunks
 │   │   ├── visuals.py                # tables -> Markdown, figures -> image-model description / OCR
 │   │   ├── page_numbers.py           # printed page / slide numbers ("slide 10" is not PDF page 10)
+│   │   ├── convert.py                # Word / PowerPoint / text -> PDF on upload (one page per slide)
 │   │   └── embedder.py               # fastembed / ONNX batch embedding
 │   │
 │   ├── storage/
@@ -1219,6 +1250,7 @@ DocuMind/
 │   ├── test_quality_frontend.py      # 10 tests: page-view captions, badges, the report table, requests
 │   ├── test_ragas_eval.py            # 18 tests: RAGAS scores, picking questions, alerts (complete runs only), cleaned answers, timetable, endpoints
 │   ├── test_llm_backup.py            # 28 tests: when the backup model answers, and when it must not; the other provider behind both GROQ models
+│   ├── test_convert.py               # 27 tests: Word / PowerPoint / text to PDF, slide = page, upload reasons, short slides searchable
 │   ├── test_page_numbers.py          # 17 tests: printed page / slide numbers (labels, margins), page-only questions, "slide 10" finds it, upgrade of older uploads
 │   ├── test_section_headings.py      # 12 tests: what is a heading, section labels stop after 4 pages, carried to the next page, upgrade of older uploads, search finds a continued list
 │   ├── test_ai_errors.py             # 16 tests: clear messages when the AI's limit is used up, saved results kept
@@ -1246,7 +1278,7 @@ DocuMind/
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| POST | `/upload` | Upload PDFs (PDF only, any count). A file identical to one already in the project is skipped and listed under `duplicates` |
+| POST | `/upload` | Upload PDF, Word (.docx), PowerPoint (.pptx) or text (.txt, .md) files, any count. Non-PDFs are turned into a PDF. A file identical to one already in the project is skipped and listed under `duplicates`; an unusable one is listed under `rejected` with the reason in `rejected_why` |
 | GET | `/jobs/{job_id}` | Upload + indexing progress |
 | POST | `/query` | Ask a question (streaming SSE). Optional `doc_ids` limits the search to those documents |
 | GET | `/documents` | List indexed PDFs in a project |
@@ -1568,6 +1600,7 @@ docker compose exec -T backend python -W ignore - < tests/test_ragas_eval.py
 docker compose exec -T backend python -W ignore - < tests/test_llm_backup.py
 docker compose exec -T backend python -W ignore - < tests/test_section_headings.py
 docker compose exec -T backend python -W ignore - < tests/test_page_numbers.py
+docker compose exec -T backend python -W ignore - < tests/test_convert.py
 ```
 
 The page-view (18), tables & figures (30), quality-check (18) and RAGAS (18) tests build their own small

@@ -6,6 +6,7 @@ from typing import List
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
 from app.config import settings
+from app.ingestion.convert import ConvertError, kind_of, title_of, to_pdf, unsupported_reason
 from app.storage.db import SessionLocal
 from app.storage import models
 from app.storage.file_hash import sha256_bytes
@@ -18,8 +19,8 @@ router = APIRouter()
 # (two requests at the same instant) would both pass the check and store the file twice.
 _register_lock = threading.Lock()
 
-# Only accept PDF files
-ALLOWED_TYPES = {"application/pdf"}
+# PDFs, and Word / PowerPoint / text files (turned into a PDF on arrival, app/ingestion/convert.py).
+# The type is decided by the file name and its first bytes, never by the label the browser sends.
 
 
 @router.post("/upload")
@@ -28,8 +29,10 @@ def upload_pdfs(
     project_id: str = Form(...),
 ):
     """
-    Accepts one or more PDF files and queues one Celery ingestion job per file.
-    Returns immediately — no waiting for processing to finish.
+    Accepts one or more files and queues one Celery ingestion job per file.
+    PDFs are stored as they are; .docx, .pptx, .txt and .md files are turned into a PDF first
+    (one page per slide for a presentation). Returns without waiting for processing.
+    A file that cannot be used is listed under "rejected", with the reason in "rejected_why".
 
     A file that is byte-for-byte the same as one already in the project (whatever it is
     called) is NOT stored or processed again; it is reported under "duplicates" instead.
@@ -42,21 +45,26 @@ def upload_pdfs(
 
     accepted = []
     rejected = []
+    rejected_why = {}
     duplicates = []
     db = SessionLocal()
 
     try:
         for file in files:
-            # ── Validate: must be a PDF ───────────────────────────────
-            is_pdf = (
-                file.content_type in ALLOWED_TYPES
-                or (file.filename or "").lower().endswith(".pdf")
-            )
-            if not is_pdf:
+            content = file.file.read()
+
+            # ── Validate: a PDF, or a file we can turn into one ──────────
+            kind = kind_of(file.filename, content)
+            if not kind:
                 rejected.append(file.filename)
+                rejected_why[file.filename] = unsupported_reason(file.filename)
+                continue
+            if kind == ".pdf" and content[:5] != b"%PDF-":
+                rejected.append(file.filename)
+                rejected_why[file.filename] = "this file is not really a PDF (it may be damaged)"
                 continue
 
-            content = file.file.read()
+            # the same bytes uploaded again are a duplicate, whatever the type
             digest = sha256_bytes(content)
 
             with _register_lock:
@@ -79,6 +87,15 @@ def upload_pdfs(
                     })
                     continue
 
+                # ── Word / PowerPoint / text: make the PDF everything else reads ──
+                if kind != ".pdf":
+                    try:
+                        content = to_pdf(content, file.filename)
+                    except ConvertError as e:
+                        rejected.append(file.filename)
+                        rejected_why[file.filename] = str(e)
+                        continue
+
                 # ── Save file to disk ─────────────────────────────────────
                 doc_id = str(uuid.uuid4())
                 os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
@@ -91,7 +108,7 @@ def upload_pdfs(
                     doc_id       = doc_id,
                     project_id   = project_id,
                     filename     = file.filename,
-                    title        = (file.filename or "").replace(".pdf", ""),
+                    title        = title_of(file.filename),
                     file_path    = file_path,
                     content_hash = digest,
                     status       = "queued",
@@ -114,12 +131,14 @@ def upload_pdfs(
     if not accepted and rejected and not duplicates:
         raise HTTPException(
             status_code=400,
-            detail=f"No valid PDFs found. Rejected: {rejected}",
+            detail="No file could be used: " + "; ".join(
+                f"{name}: {rejected_why.get(name, 'not supported')}" for name in rejected),
         )
 
     return {
         "accepted":       accepted,
         "rejected":       rejected,
+        "rejected_why":   rejected_why,
         "duplicates":     duplicates,
         "document_count": len(accepted),
     }

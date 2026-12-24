@@ -198,11 +198,20 @@ class Chunker:
         sections: List[Tuple[str, str, int]],
     ) -> List[Chunk]:
         chunks = []
-        for page_num, window, heading in self.page_windows(page_texts):
+        windows = self.page_windows(page_texts)
+        per_page: dict = {}
+        for page_num, _, _ in windows:
+            per_page[page_num] = per_page.get(page_num, 0) + 1
+        for page_num, window, heading in windows:
             section = heading or self._section_for_page(page_num, sections)
-            if len(window.split()) > 20:
+            words = len(window.split())
+            # A short page (a slide with a title and a few bullets) is still kept when it is the
+            # page's only text, so "what is on slide 3?" has that slide to answer from.
+            if words > 20 or (per_page[page_num] == 1 and words >= self.MIN_PAGE_WORDS):
                 chunks.append(self._make_chunk(doc_id, page_num, 3, section, window))
         return chunks
+
+    MIN_PAGE_WORDS = 4
 
     def page_windows(self, page_texts: List[Tuple[int, str]]) -> List[Tuple[int, str, Optional[str]]]:
         """

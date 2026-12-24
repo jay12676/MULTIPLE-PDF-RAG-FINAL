@@ -596,11 +596,14 @@ with st.sidebar:
     st.markdown('<hr class="custom-divider">', unsafe_allow_html=True)
 
     # ── PDF Upload ───────────────────────────────────────────────────────────
-    st.markdown('<div class="section-label">📤 Upload PDFs</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-label">📤 Upload documents</div>', unsafe_allow_html=True)
 
     uploaded = st.file_uploader(
-        "Drop PDFs here",
-        type=["pdf"],
+        "Drop PDFs, Word, PowerPoint or text files here",
+        type=["pdf", "docx", "pptx", "txt", "md"],
+        help="PDF, Word (.docx), PowerPoint (.pptx) and text (.txt, .md). Word, PowerPoint and text "
+             "files are turned into a PDF, one page per slide, so page and slide questions work "
+             "the same. Old .doc / .ppt files: save them as .docx / .pptx first.",
         accept_multiple_files=True,
         label_visibility="collapsed",
         key=f"uploader_{st.session_state['uploader_key']}",
@@ -618,10 +621,11 @@ with st.sidebar:
         for dup in result.get("duplicates", []):
             st.session_state["skipped_uploads"].append(dup)
 
+        _why = result.get("rejected_why") or {}
         for name in result.get("rejected", []):
             # kept in session state so the message survives the uploader reset below
             st.session_state["failed_uploads"].append(
-                {"filename": name, "error": "rejected — not a PDF"}
+                {"filename": name, "error": f"rejected: {_why.get(name, 'not a supported file')}"}
             )
 
         # Empty the uploader once files were accepted, so a second click can't
@@ -667,7 +671,7 @@ with st.sidebar:
 
     if not docs:
         st.markdown(
-            '<p style="color:#A0AEC0;font-size:0.8rem;">No documents yet. Upload PDFs above.</p>',
+            '<p style="color:#A0AEC0;font-size:0.8rem;">No documents yet. Upload PDFs, Word, PowerPoint or text files above.</p>',
             unsafe_allow_html=True,
         )
     else:
